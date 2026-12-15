@@ -12,8 +12,10 @@ failing step neither stops the next step nor escapes the task.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -24,7 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 import pytest
 
 from kiro_crew import agent as agent_mod
-from kiro_crew import agent_scratch, staging
+from kiro_crew import agent_scratch, http_proxy, staging
 from kiro_crew.agent_sdk.drivers import acp as acp_driver
 from kiro_crew.dashboard import side_readonly_spec
 from kiro_crew.deploy.transfer_staging import STAGING_DIR_LEAF
@@ -252,3 +254,27 @@ async def test_gateway_start_stops_naming_an_inherited_scratch_tree_as_its_temp(
     temp = tempfile.gettempdir()
     assert Path(temp) != tree and agent_scratch.scratch_root() not in Path(temp).parents
     assert [os.environ[key] for key in ("TMPDIR", "TMP", "TEMP")] == [temp] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_windows_proxy_set_only_by_a_setup_script_is_named_once_at_boot(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No resolver runs a setup (PAC) script, so with one alone the boot log says so once."""
+    _seams(monkeypatch, fail=False)
+    winreg = SimpleNamespace(
+        HKEY_CURRENT_USER="HKCU",
+        OpenKey=lambda _hive, _key: contextlib.nullcontext(),
+        QueryValueEx=lambda _key, _name: ("http://pac.example/proxy.pac", 1),
+    )
+    monkeypatch.setitem(sys.modules, "winreg", winreg)
+    monkeypatch.setattr(http_proxy, "sys", SimpleNamespace(platform="win32"), raising=False)
+    monkeypatch.setattr(http_proxy.urllib.request, "getproxies_registry", dict, raising=False)
+
+    with caplog.at_level(logging.WARNING, logger=http_proxy.__name__):
+        await _run_and_settle()
+        notice = [t for t in asyncio.all_tasks() if t.get_name() == "pac-proxy-notice"]
+        await asyncio.gather(*notice)
+
+    warnings = [r.getMessage() for r in caplog.records if r.name == http_proxy.__name__]
+    assert len(warnings) == 1 and "HTTPS_PROXY" in warnings[0], warnings

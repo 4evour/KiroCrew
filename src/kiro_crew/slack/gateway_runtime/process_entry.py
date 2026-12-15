@@ -620,6 +620,14 @@ async def run_gateway(
 
     start_container_limit_notice(cfg)
 
+    # ── Windows setup-script proxy notice ──
+    # One WARNING when the Windows proxy is set only by a setup (PAC) script,
+    # which the proxy resolvers cannot run. Registry read scheduled in the
+    # background and never awaited.
+    from kiro_crew.http_proxy import start_pac_proxy_notice
+
+    start_pac_proxy_notice()
+
     # ── KAS kiro-cli floor ──
     # A configured KAS on a kiro-cli that cannot select the KAS engine falls back
     # to kiro-cli, with the notice in the log. Scheduled in the background, never
