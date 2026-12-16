@@ -24,7 +24,7 @@ import { persistedSendIds, pruneDeliveredAttempts } from './sendAttempts'
 import { walkWindowBackTo } from './windowWalk'
 import { recordSlotRead } from '../../dev/slotReadCounts'
 import { settleToolLogFromRows, settleUnreturnedToolCalls } from './activity'
-import { rowsLandedDuringFetch } from './slotSwitch'
+import { keptUnconfirmedSends, pageWarnedSends, placeAboveUnseen, rowsLandedDuringFetch } from './slotSwitch'
 
 /** The two row kinds a person decides on and the client stamps locally: a tool
  *  permission and an MCP server's elicitation. Both are held out of a refreshed
@@ -157,7 +157,7 @@ let refreshSeqCounter = 0
 const nextRefreshSeq = (): number => ++refreshSeqCounter
 
 export const refreshSlot = createAsyncThunk<
-  (Awaited<ReturnType<typeof fetchSlotDetail>> & { refreshSeq: number; liveFrameSeqAtDispatch: number; idsAtDispatch: string[] }) | null,
+  (Awaited<ReturnType<typeof fetchSlotDetail>> & { refreshSeq: number; liveFrameSeqAtDispatch: number; idsAtDispatch: string[]; pageWarned?: string[] }) | null,
   string | { key: string; onlyIfUnchanged?: boolean; reachTs?: string },
   { fulfilledMeta: { recoveryRevision?: number } }
 >(
@@ -179,7 +179,7 @@ export const refreshSlot = createAsyncThunk<
     // index, because rows can be added or removed during the round trip.
     const idsAtDispatch = identitiesOf(state.messages)
     const finish = (page: Awaited<ReturnType<typeof fetchSlotDetail>> | null) =>
-      fulfillWithValue(page ? { ...page, refreshSeq, liveFrameSeqAtDispatch: liveAtStart, idsAtDispatch } : null,
+      fulfillWithValue(page ? { ...page, refreshSeq, liveFrameSeqAtDispatch: liveAtStart, idsAtDispatch, pageWarned: pageWarnedSends(key) } : null,
         onlyIfUnchanged ? { recoveryRevision: state.recoveryRevision ?? 0 } : {})
     const isStale = () => onlyIfUnchanged &&
       ((getState() as { chat: ChatState }).chat.recoveryRevision ?? 0) !== (state.recoveryRevision ?? 0)
@@ -734,6 +734,10 @@ export function addSlotRefreshCases(builder: ActionReducerMapBuilder<ChatState>)
           end += 1
         }
       }
+      // An unconfirmed send the page carries nowhere stays too (see `keptUnconfirmedSends`),
+      // but is not live: its run is over, so it stays out of `pagePredatesLiveSend`.
+      const unconfirmed = keptUnconfirmedSends(rowsBeforeRefresh, action.payload.pageWarned, state.messages, messages, queue)
+      if (unconfirmed.length) state.messages = placeAboveUnseen(state.messages, unconfirmed, rowsBeforeRefresh)
       // The segment, tool and card rows a live frame added after the page was read
       // (see `rowsLandedDuringFetch`). One proves an idle page was read before the
       // turn that wrote it, as a live send does (`switchSlot.fulfilled` reads it
@@ -1034,7 +1038,22 @@ export function addSlotRefreshCases(builder: ActionReducerMapBuilder<ChatState>)
       // The rescued tail recovers prior rows the base DROPPED, so a base already
       // carrying all of prior must not append it again -- that duplicates rows.
       const keepsAllPrior = keptPrior || priorEndsBeforePage
-      const mergedRaw = newerTail.length && !keepsAllPrior ? [...base, ...newerTail] : base
+      // An unconfirmed send whose run already settled and that the page carries nowhere keeps
+      // its place above the rows this pane never showed, wherever it sits in the cache (an
+      // earlier warm may have seated it above the anchor), with its WARN notice under it. While
+      // its turn is still pending it stays where base leaves it: last, where
+      // `switchSlot.pending` looks for it (`_switchLiveFrom`).
+      const carried = new Set([...persistedSendIds(warmed), ...(queue ?? []).map(q => q.sendId)])
+      const lostSends = priorRun?.pendingTurn || serverShrank || walkUnanchored ? [] : tailNotInPage(prior.filter(m =>
+        m.role === 'user' && !!m.meta?.optimistic && !!m.meta.deliveryUnconfirmed
+        && typeof m.meta.sendId === 'string' && !!m.meta.sendId && !carried.has(m.meta.sendId)), warmed)
+      const lostIds = new Set(lostSends.map(m => m.meta?.sendId))
+      const unconfirmedTail = prior.filter(m => lostSends.includes(m)
+        || (m.role === 'notice' && lostIds.has(m.meta?.deliveryNoticeFor)))
+      const rescued = newerTail.filter(m => !unconfirmedTail.includes(m))
+      const appended = rescued.length && !keepsAllPrior ? [...base, ...rescued] : base
+      const seated = keepsAllPrior ? [] : unconfirmedTail.filter(m => !appended.includes(m))
+      const mergedRaw = seated.length ? placeAboveUnseen(appended, seated, prior) : appended
       // A queued row has no identity, so both merge branches keep one the warm
       // already re-added; collapsing once dedupes it and restores queued-last.
       // A pending coordinator card lives only in this cache (see

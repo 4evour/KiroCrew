@@ -988,9 +988,15 @@ export function endsInRunningCall(rows: readonly ChatMessage[]): boolean {
 /** How many rows of a kept older head came from SERVER history, for shifting the
  *  paging cursor. The cursor is a row OFFSET, so client-only rows must not count
  *  toward it. Callers already strip `thinking`, so including it in the shared set
- *  costs nothing here and keeps one definition of durable. */
+ *  costs nothing here and keeps one definition of durable. A kept unconfirmed send
+ *  (`keptUnconfirmedSends`) and its delivery notice exist only in this client. */
 export function serverRowCount(rows: ChatMessage[]): number {
-  return rows.filter(isDurableRow).length
+  return rows.filter(m => isDurableRow(m) && !isUnconfirmedSendRow(m)).length
+}
+
+function isUnconfirmedSendRow(m: ChatMessage): boolean {
+  return (m.role === 'user' && !!m.meta?.optimistic && !!m.meta.deliveryUnconfirmed)
+    || (m.role === 'notice' && !!m.meta?.deliveryNoticeFor)
 }
 
 /** Is there a row the server PERSISTS but that carries no `meta.mid`?
