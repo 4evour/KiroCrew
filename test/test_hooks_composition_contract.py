@@ -277,7 +277,11 @@ _NEW_OWNER_DEFS: dict[str, tuple[str, ...]] = {
 #: ``_governance_denial`` also takes a keyword ``subagent_tool=False`` (the call names
 #: its backend's own sub-agent tool, so the spawn policy judges it with no target), so
 #: every existing caller still fits.
-_BASE_SHAPE_DIGEST = "4524d2708fb2dd433d9b8a1fc3d758fe951263de4f8c2e925c6a027a46eaf0b4"
+#: ``_script_hooks_capability_denied`` and ``_audit_governance_hook_decision`` take a
+#: trailing ``agent=""`` (the hook's own agent), and the first a trailing
+#: ``spec_origin=""`` (its spec's origin) and ``command=None`` (the command it will
+#: run), so every existing caller still fits.
+_BASE_SHAPE_DIGEST = "121ed18a21bbf6e84838de0c87d3000d0a29f80aaef5bf0e1a1bc3cc0be3d17b"
 
 #: Definitions that stay in the facade file, each because a guard, a contract or the
 #: ``compose`` ordering reads it there. The reason per entry is in
