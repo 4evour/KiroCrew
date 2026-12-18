@@ -72,7 +72,7 @@ from kiro_crew.acp.install_removed import (
     is_own_install_removed,
     restart_available,
 )
-from kiro_crew.acp.launch import LaunchRequest, launch
+from kiro_crew.acp.launch import LaunchRequest, launch, refuse_moved_workspace
 from kiro_crew.acp.launch_child_stop import admitted_until_resume
 from kiro_crew.acp.no_model_provider import AcpNoModelProvider
 from kiro_crew.acp.pi_mcp_registration import verify_registration
@@ -1363,6 +1363,14 @@ async def _initialize_session(self: AcpClient, *, new_session_only: bool = False
     await self._judge_activated_model()
 
 
+def _make_work_dir(client: AcpClient) -> None:
+    """Make *client*'s work dir, after the check that a conversation's folders are still
+    the ones its turn admitted (``launch.refuse_moved_workspace``), so a removed one is
+    never made again. Blocking."""
+    refuse_moved_workspace(getattr(client, "_session_key", None))
+    ensure_directory(client._work_dir)  # 0700 only when it is in the data home
+
+
 async def ensure_ready(self: AcpClient) -> None:
     """Ensure process is spawned and session is initialized.
 
@@ -1401,7 +1409,7 @@ async def ensure_ready(self: AcpClient) -> None:
         finally:
             self._reset_state()
     if not self._work_dir_ready:
-        await asyncio.to_thread(ensure_directory, self._work_dir)
+        await asyncio.to_thread(_make_work_dir, self)
         self._work_dir_ready = True
     if self._process and self._process.returncode is None and self._session_id:
         if getattr(self, "_activated_model", ""):

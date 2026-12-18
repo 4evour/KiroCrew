@@ -1301,6 +1301,23 @@ def resolve_session_masks(
     return hidden, tuple(dict.fromkeys(readonly))
 
 
+def refuse_moved_workspace(session_key: str | None) -> None:
+    """Refuse a bound session's spawn when its working directory is missing or is
+    another folder than the one its turn admitted (``session_mounts.refuse_moved``).
+    Blocking. Each driver runs it first, before it makes the working directory or
+    writes a setting there.
+    """
+    from kiro_crew import session_mounts
+
+    try:
+        session_mounts.refuse_moved(session_key)
+    except session_mounts.WorkspaceRefused as exc:
+        raise SessionMaskRefused(
+            f"this conversation's working directory cannot be used ({exc.message}), so it "
+            "was not started"
+        ) from exc
+
+
 @dataclass(frozen=True)
 class LaunchedProcess:
     """A created, still-suspended host process, and what its launch decided."""
