@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react'
 import ShareMessageModal from './ShareMessageModal'
 import { SHARE_REPO_URL } from './shareSupport'
 
@@ -459,6 +459,40 @@ describe('ShareMessageModal', () => {
     expect(screen.queryByTestId('share-linkedin')).toBeNull()
     // The local actions do not depend on the site list.
     expect(screen.getByTestId('share-download')).not.toBeDisabled()
+  })
+
+  it('reads the site list again on Retry and draws the sites it returns', async () => {
+    dashCfgMock.mockRejectedValueOnce(new Error('offline'))
+    await renderModal()
+    const retry = await screen.findByTestId('share-sites-retry')
+    expect(dashCfgMock).toHaveBeenCalledTimes(1)
+    fireEvent.click(retry)
+    expect(await screen.findByTestId('share-x')).toBeInTheDocument()
+    expect(dashCfgMock).toHaveBeenCalledTimes(2)
+    expect(screen.queryByTestId('share-sites-error')).toBeNull()
+    expect(screen.queryByTestId('share-sites-retry')).toBeNull()
+  })
+
+  it('keeps Retry on the page after the site-list notice is closed', async () => {
+    dashCfgMock.mockRejectedValueOnce(new Error('offline'))
+    await renderModal()
+    const notice = await screen.findByTestId('share-sites-error')
+    fireEvent.click(within(notice).getByRole('button', { name: 'Dismiss' }))
+    expect(screen.queryByTestId('share-sites-error')).toBeNull()
+    // Same shape as its neighbours in the action grid: an icon before the label.
+    expect(screen.getByTestId('share-sites-retry').querySelector('svg')).not.toBeNull()
+    fireEvent.click(screen.getByTestId('share-sites-retry'))
+    expect(await screen.findByTestId('share-x')).toBeInTheDocument()
+    expect(screen.getByTestId('share-linkedin')).toBeInTheDocument()
+    expect(screen.queryByTestId('share-sites-retry')).toBeNull()
+  })
+
+  it('offers no Retry when the policy permits no site', async () => {
+    dashCfgMock.mockResolvedValue({ social_share_sites: [] })
+    await renderModal()
+    expect(screen.queryByTestId('share-x')).toBeNull()
+    expect(screen.queryByTestId('share-sites-error')).toBeNull()
+    expect(screen.queryByTestId('share-sites-retry')).toBeNull()
   })
 
   it('re-reads the site list before navigating and stops when the site was withdrawn', async () => {
