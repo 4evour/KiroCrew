@@ -21,6 +21,13 @@ from kiro_crew.acp.client import (
     _resolve_vendored_claude_acp,
     _vendored_acp_roots,
 )
+from kiro_crew.acp.transport_errors import AcpError
+from kiro_crew.agent_sdk.backends import (
+    ACP_BACKEND_COPILOT,
+    ACP_BACKEND_GOOSE,
+    ACP_BACKEND_OPENCODE,
+)
+from kiro_crew.agent_sdk.drivers.acp_vocab import is_user_worded_failure
 from kiro_crew.testing.ids import UNALLOCATABLE_PID
 
 
@@ -290,7 +297,7 @@ class TestResolveClaudeAcpBin:
     ) -> tuple[Path, Path]:
         """``npm i -g`` of the adapter on Windows: *launcher* beside the package, on PATH.
 
-        *nodes* holds the ``node`` PATH answers. Every other rung is silent.
+        *nodes* holds the PATH answers, by name. Every other rung is silent.
         """
         from kiro_crew.acp import client as client_mod
 
@@ -336,7 +343,7 @@ class TestResolveClaudeAcpBin:
 
         path_node = tmp_path / "nodejs" / "node.exe"
         _shim, entry = self._windows_npm_adapter(
-            tmp_path, monkeypatch, "claude-agent-acp.cmd", {"node": path_node}
+            tmp_path, monkeypatch, "claude-agent-acp.cmd", {"node.exe": path_node}
         )
         node = tmp_path / node_dir / "node.exe"
         node.write_bytes(b"MZ")
@@ -359,6 +366,91 @@ class TestResolveClaudeAcpBin:
         )
         argv, _search_path = client_mod._resolve_claude_acp_bin()
         assert argv == [os.path.realpath(launcher)]
+
+
+class TestSelfServedCommand:
+    """``self_served_command`` maps only an npm ``.cmd`` shim on Windows."""
+
+    @staticmethod
+    def _shim(tmp_path, entry: str) -> tuple[Path, Path]:
+        target = tmp_path / "node_modules" / entry
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+        shim = tmp_path / "opencode.cmd"
+        shim.write_text("@echo off\n", encoding="utf-8")
+        return shim, target
+
+    def test_off_windows_the_binary_is_kept(self, tmp_path, monkeypatch):
+        from kiro_crew.acp import launch as launch_mod
+
+        shim, _target = self._shim(tmp_path, "opencode-ai/bin/opencode.exe")
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", False)
+        assert launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim)) == [str(shim)]
+
+    def test_an_older_script_entry_runs_with_the_node_on_path(self, tmp_path, monkeypatch):
+        from kiro_crew.acp import launch as launch_mod
+
+        shim, target = self._shim(tmp_path, "opencode-ai/bin/opencode")
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
+        monkeypatch.setattr(launch_mod.shutil, "which", lambda name, path=None: "/opt/node")
+        assert launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim)) == [
+            "/opt/node",
+            str(target.resolve()),
+        ]
+
+    def test_a_script_entry_with_no_node_is_refused_not_run_as_the_shim(
+        self, tmp_path, monkeypatch
+    ):
+        from kiro_crew.acp import launch as launch_mod
+
+        shim, _target = self._shim(tmp_path, "opencode-ai/bin/opencode")
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
+        monkeypatch.setattr(launch_mod.shutil, "which", lambda name, path=None: None)
+        with pytest.raises(
+            AcpError, match=r"^opencode needs Node\.js, but no node\.exe was found\. Install"
+        ) as raised:
+            launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim))
+        exc = raised.value
+        assert exc.user_worded is True
+        assert exc.transient is False
+        assert is_user_worded_failure(exc)
+        assert str(shim) not in str(exc)
+
+    def test_a_node_cmd_on_path_is_refused_not_run_as_the_node(self, tmp_path, monkeypatch):
+        # A batch ``node.cmd`` still starts through cmd.exe, which drops a UNC work dir.
+        from kiro_crew.acp import launch as launch_mod
+
+        shim, _target = self._shim(tmp_path, "opencode-ai/bin/opencode")
+        node_cmd = str(tmp_path / "nodejs" / "node.cmd")
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
+        monkeypatch.setattr(
+            launch_mod.shutil, "which", lambda name, path=None: node_cmd if name == "node" else None
+        )
+        with pytest.raises(AcpError, match=r"no node\.exe was found"):
+            launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim))
+
+    def test_a_row_without_npm_entries_keeps_the_shim(self, tmp_path, monkeypatch):
+        from kiro_crew.acp import launch as launch_mod
+
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
+        shim = tmp_path / "goose.cmd"
+        shim.write_text("@echo off\n", encoding="utf-8")
+        assert launch_mod.self_served_command(ACP_BACKEND_GOOSE, str(shim)) == [str(shim)]
+
+    def test_every_npm_harness_started_on_windows_names_what_its_launcher_runs(self):
+        # A harness that native Windows starts and npm installs runs the file its
+        # ``.cmd`` launcher would start; a row with no entries keeps the launcher.
+        from kiro_crew.agent_sdk.backends_launch import ACP_BACKEND_LAUNCH
+        from kiro_crew.agent_sdk.tool_gate import WINDOWS_MASK_STATE_FOLDERS
+
+        npm_rows = {
+            backend: ACP_BACKEND_LAUNCH[backend]
+            for backend in WINDOWS_MASK_STATE_FOLDERS
+            if backend in ACP_BACKEND_LAUNCH
+            and ACP_BACKEND_LAUNCH[backend].install_command.startswith("npm i -g ")
+        }
+        assert {ACP_BACKEND_COPILOT, ACP_BACKEND_OPENCODE} <= set(npm_rows)
+        assert sorted(b for b, row in npm_rows.items() if not row.npm_bin_entries) == []
 
 
 class TestResolveClaudeCodeExecutable:
