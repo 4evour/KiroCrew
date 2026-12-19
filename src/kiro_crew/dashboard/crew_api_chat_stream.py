@@ -103,13 +103,47 @@ logger = logging.getLogger(__name__)
 
 #: One record's budget: reply characters and the texts of its tool calls and approvals
 #: (ids, names, arguments, output, and the latest output a call's mid-stream frames
-#: sent), with each empty control part charged one character too. The basis is the
-#: most one Crew API event stream keeps (``crew_api_event_records.MAX_FILE_BYTES``,
-#: 8 MiB). It guards
-#: the gateway's memory on a very long turn. Past it the record ends ``incomplete`` and
-#: leaves the book: its readers get the terminal event and the turn runs on; the chat's
-#: items hold the reply.
+#: sent), with each empty control part charged one character too on a record nobody
+#: watches (a watched record's segment marks are free: :func:`_keeps_mark`). It guards the
+#: gateway's memory: a record is held in memory for the whole turn, however long the
+#: turn runs. Its size is the most one Crew API event stream keeps
+#: (``crew_api_event_records.MAX_FILE_BYTES``, 8 MiB). Past it a record nobody watches
+#: ends ``incomplete`` and leaves the book: its readers get the terminal event and the
+#: turn runs on; the chat's items hold the reply. A watched record (:func:`watch`)
+#: charges only its reply text to this bound, and its tool texts to
+#: :data:`MAX_TOOL_CHARS`, so no tool output takes room from the reply. Past it the
+#: watched record keeps everything it holds and takes no more reply text, and its
+#: reader answers ``incomplete`` with :data:`TEXT_LIMIT`. It is well past the most
+#: reply a response's record keeps (``crew_api_response_records.MAX_REPLY_BYTES``), so
+#: a reply cut here is one no record could keep whole either. The watched records of
+#: one slot share the bound.
 MAX_TEXT_CHARS: Final = 8 * 1024 * 1024
+#: The most characters of tool texts (call ids, labels, arguments, outputs, an
+#: approval's input) a watched record holds. It guards the gateway's memory. Past it
+#: each later long text (arguments, output, an approval's input) is kept as
+#: :data:`_TEXT_CUT`, so what it holds past here is bounded by :data:`MAX_PARTS` and
+#: :data:`LABEL_MAX`; the reply text is still taken, and the reader answers
+#: ``incomplete`` with :data:`TEXT_LIMIT`. The watched records of one slot share it.
+MAX_TOOL_CHARS: Final = 8 * 1024 * 1024
+#: The most tool parts one record keeps: tool call frames (a call's first frame and
+#: each frame that refines it) and approvals. A call's result is not counted: a call has
+#: one. Apart from these it is also the most segment marks (cuts and drops) a record
+#: keeps. It guards the gateway's memory and the size of the live answer: with
+#: :data:`LABEL_MAX` it bounds what the labels of one record hold, and the number of
+#: items and marks, which no budget of the reply's bytes does. Its size is well past what one turn calls in practice. Past
+#: it a record nobody watches ends ``incomplete`` and leaves the book, as past
+#: :data:`MAX_TEXT_CHARS`. A watched record keeps its reply and every part it holds,
+#: keeps taking reply text, takes no more of these parts, and counts each call and
+#: approval it left out (:attr:`_Turn.omitted`); its reader answers ``incomplete`` with
+#: :data:`PART_LIMIT`. At the mark bound one more mark is kept to close the text
+#: recorded since the last one, and the record then takes no more text and no more
+#: marks (:func:`_keeps_mark`). The watched records of one slot share the bound.
+MAX_PARTS: Final = 1024
+#: The ``incomplete_details.reason`` of a turn whose record passed :data:`MAX_TEXT_CHARS`
+#: or :data:`MAX_TOOL_CHARS`, or cut a label it shows (:data:`LABEL_MAX`).
+TEXT_LIMIT: Final = "turn_token_limit"
+#: The ``incomplete_details.reason`` of a turn whose record passed :data:`MAX_PARTS`.
+PART_LIMIT: Final = "tool_call_limit"
 
 _TEXT: Final = "text"
 _BACK: Final = "back"
@@ -118,10 +152,28 @@ _DROP: Final = "drop"
 _CALL: Final = "call"
 _RESULT: Final = "result"
 _ASK: Final = "ask"
+#: The tool parts :data:`MAX_PARTS` counts.
+_COUNTED: Final = (_CALL, _ASK)
+#: The segment marks :data:`MAX_PARTS` counts apart.
+_MARKS: Final = (_CUT, _DROP)
+#: What a watched record past :data:`MAX_TOOL_CHARS` keeps of a tool part's long text.
+_TEXT_CUT: Final = "[cut]"
 #: The ``server_label`` of the agent's own tools, as ``crew_api_chat_items`` gives it.
 BUILTIN: Final = "builtin"
 #: The fields of a tool call a ``tool_call`` frame names.
 _CALL_FIELDS: Final = ("server", "tool_name", "title", "arguments")
+#: The most characters a watched record (:func:`watch`) keeps of a tool's server, name
+#: or title: a label past it is cut and ends with ``[cut]``. When the output shows the
+#: cut label (a server, a tool name, or a title that names a call with no tool name),
+#: the record's reason is then :data:`TEXT_LIMIT`; a title the output does not show (a
+#: shell call's command, beside its tool name) is cut without changing the answer. A
+#: call id past it is not kept, nor is its call: it is counted as left out, with
+#: :data:`PART_LIMIT`. It guards the memory a watched record holds past
+#: :data:`MAX_TOOL_CHARS`, where each label is kept per part (:data:`MAX_PARTS`), and the
+#: size of the live answer. A record nobody watches keeps labels and ids whole: its text
+#: bound guards its memory. Its size holds any server or tool name an MCP server gives.
+LABEL_MAX: Final = 256
+_LABEL_CUT: Final = " [cut]"
 
 #: Reads the approval records of the requests waiting on the slot, as
 #: ``crew_api_approvals.record_raised`` returns them; never raises.
@@ -151,16 +203,54 @@ class _Turn:
     #: Per open tool call id, the latest non-empty output its mid-stream frames sent:
     #: the dashboard keeps it when the final frame carries none.
     outputs: dict[str, str] = field(default_factory=dict)
+    #: Kept for a reader of its slot after it ends (:func:`watch`).
+    watched: bool = False
+    #: How many tool parts :data:`MAX_PARTS` counts it holds.
+    tools: int = 0
+    #: How many segment marks it holds.
+    marks: int = 0
+    #: It passed :data:`MAX_TEXT_CHARS`: it takes no more reply text.
+    full: bool = False
+    #: On a watched record, the characters of tool texts it holds (:data:`MAX_TOOL_CHARS`).
+    tool_size: int = 0
+    #: A watched record passed :data:`MAX_TOOL_CHARS`: its later long tool texts are cut.
+    tools_full: bool = False
+    #: Reply text was recorded since its last kept segment mark.
+    open_text: bool = False
+    #: A watched record at its mark bound closed its last segment: it takes no more
+    #: reply text and no more marks.
+    closed: bool = False
+    #: Why it holds less than the turn said, the first bound it passed:
+    #: :data:`TEXT_LIMIT` or :data:`PART_LIMIT`, else ``None``.
+    bounded: str | None = None
+    #: How many tool calls and approvals it left out past a bound.
+    omitted: int = 0
+    #: The tool call ids it left out (:func:`_id_key`), so each is counted once; at
+    #: most :data:`MAX_PARTS` of them.
+    left_out: set[str] = field(default_factory=set)
 
     def add(self, kind: str, text: Any = "", size: int | None = None) -> None:
-        self.size += (len(text) or 1) if size is None else size
+        cost = (len(text) or 1) if size is None else size
+        if self.watched and (kind in _COUNTED or kind == _RESULT):
+            self.tool_size += cost
+        else:
+            self.size += cost
+        if kind in _COUNTED:
+            self.tools += 1
+        elif kind in _MARKS:
+            self.marks += 1
+            self.open_text = False
+        elif kind in (_TEXT, _BACK):
+            self.open_text = True
         self.parts.append((kind, text))
         self._wake()
 
     def end(self, result: str) -> None:
         # An approval whose id is still unread has no item: every reader then agrees.
+        # On a watched record a read already under way settles it instead: its reader
+        # waits for that read (``crew_api_response_feed.Feed.pending``).
         for kind, ask in self.parts:
-            if kind == _ASK:
+            if kind == _ASK and not (self.watched and ask.task is not None and not ask.task.done()):
                 ask.settle(None, wake=False)
         self.result = result
         self._wake()
@@ -181,6 +271,9 @@ class _Ask:
     name: str
     arguments: str
     lookup: Lookup
+    #: The tool name the engine gave, read when the card was registered: an app is
+    #: given only this name, and the card's row can be gone by the time it reads.
+    tool_name: str = ""
     approval_id: str | None = None
     settled: bool = False
     task: Any = None
@@ -220,8 +313,11 @@ class _Book:
     readers: int = 0
     #: Per slot key, the running turn's crew-log number and the ``meta.mid`` of the
     #: last row the chat held when it opened. Kept apart from ``turns``: a record
-    #: past its text bound leaves ``turns`` while the turn runs on.
+    #: past its bound leaves ``turns`` while the turn runs on.
     starts: dict[str, tuple[int, str]] = field(default_factory=dict)
+    #: Per watched slot key, the records of its turns in the order they opened, kept
+    #: after each turn ends (:func:`watch`).
+    watched: dict[str, list[_Turn]] = field(default_factory=dict)
 
 
 _BOOKS: weakref.WeakKeyDictionary[Any, _Book] = weakref.WeakKeyDictionary()
@@ -252,6 +348,29 @@ def turn_start(state: Any, key: str) -> tuple[int, str] | None:
     return records.starts.get(key) if records is not None else None
 
 
+def watch(state: Any, key: str) -> None:
+    """Keep the records of the turns of slot *key* that open from now on for
+    :func:`watched` until :func:`unwatch`, even once each turn ends: a ``POST
+    /v1/responses`` turn reads its own records, and a turn can end before its reader
+    first looks. Never raises."""
+    records = book(state)
+    if records is not None:
+        records.watched[key] = []
+
+
+def watched(state: Any, key: str) -> list[_Turn]:
+    """The records kept for the watched slot *key*, oldest first; none when unwatched."""
+    records = book(state)
+    return records.watched.get(key, []) if records is not None else []
+
+
+def unwatch(state: Any, key: str) -> None:
+    """Stop keeping the record of slot *key*. Never raises."""
+    records = book(state)
+    if records is not None:
+        records.watched.pop(key, None)
+
+
 def open_turn(state: Any, slot: Any, turn: int, start_mid: str = "") -> None:
     """Open the record of crew-log turn *turn* of *slot*, whose last row when the
     turn opened has the ``meta.mid`` *start_mid*. Never raises."""
@@ -267,7 +386,7 @@ def open_turn(state: Any, slot: Any, turn: int, start_mid: str = "") -> None:
             # Its end never came: it ends here so no reader waits on it.
             older.end("incomplete")
         agent = getattr(slot, "agent", "")
-        records.turns[slot.key] = _Turn(
+        record = records.turns[slot.key] = _Turn(
             key=slot.key,
             history_key=slot_history_key(slot),
             turn=turn,
@@ -275,38 +394,146 @@ def open_turn(state: Any, slot: Any, turn: int, start_mid: str = "") -> None:
             created_at=int(time.time()),
             model=agent if isinstance(agent, str) else "",
         )
+        if slot.key in records.watched:
+            kept = records.watched[slot.key]
+            if kept:
+                # One reader reads them all: they share the bounds.
+                earlier = kept[-1]
+                record.size, record.full = earlier.size, earlier.full
+                record.tool_size, record.tools_full = earlier.tool_size, earlier.tools_full
+                record.tools, record.marks = earlier.tools, earlier.marks
+                record.closed = earlier.closed
+            record.watched = True
+            kept.append(record)
     except Exception as exc:  # noqa: BLE001 - the turn never fails for it
         logger.warning("Crew API chat stream record not opened: %s", type(exc).__name__)
 
 
-def _fits(state: Any, key: str, record: _Turn, cost: int) -> bool:
-    """Whether *record* can keep *cost* more characters; past its bound it ends and
-    leaves the book. The caller charges the cost."""
-    if record.size + cost <= MAX_TEXT_CHARS:
+def _bound(record: _Turn, reason: str) -> None:
+    """*record* passed the bound of *reason*; the first bound passed is its reason."""
+    if record.bounded is None:
+        record.bounded = reason
+        logger.warning(
+            "Crew API chat stream record passed its %s bound",
+            "text" if reason == TEXT_LIMIT else "part",
+        )
+
+
+def _full(record: _Turn) -> None:
+    record.full = True
+    _bound(record, TEXT_LIMIT)
+
+
+def _past_text(state: Any, key: str, record: _Turn, cost: int) -> bool:
+    """Whether *cost* more characters pass :data:`MAX_TEXT_CHARS` for *record*. The
+    first time, a record nobody watches ends and leaves the book; a watched one
+    (:func:`watch`) keeps what it holds and takes no more reply text."""
+    if record.full:
         return True
+    if record.size + cost <= MAX_TEXT_CHARS:
+        return False
+    _full(record)
+    if not record.watched:
+        _leave(state, key, record)
+    return True
+
+
+def _past_tools(record: _Turn, cost: int) -> bool:
+    """Whether *cost* more characters of tool texts pass :data:`MAX_TOOL_CHARS` for the
+    watched *record*. The first time, its reason becomes :data:`TEXT_LIMIT`."""
+    if record.tools_full:
+        return True
+    if record.tool_size + cost <= MAX_TOOL_CHARS:
+        return False
+    record.tools_full = True
+    _bound(record, TEXT_LIMIT)
+    return True
+
+
+def _past(state: Any, key: str, record: _Turn, cost: int) -> bool:
+    """Whether *cost* more characters of a tool text pass the bound *record* charges
+    them to: :data:`MAX_TOOL_CHARS` when watched, else :data:`MAX_TEXT_CHARS`."""
+    if record.watched:
+        return _past_tools(record, cost)
+    return _past_text(state, key, record, cost)
+
+
+def _leave(state: Any, key: str, record: _Turn) -> None:
+    """End *record*, which nobody watches, ``incomplete`` past a bound: it leaves the
+    book, its readers get the terminal event, and the turn runs on."""
     records = book(state)
     if records is not None and records.turns.get(key) is record:
         del records.turns[key]
     record.end("incomplete")
-    logger.warning("Crew API chat stream record ended at its text bound")
-    return False
+
+
+def _fits(state: Any, key: str, record: _Turn, kind: str, cost: int, *, cut: bool) -> bool:
+    """Whether *record* can keep one more part of *kind* costing *cost* characters.
+    *cut* when the caller already kept a tool part's long text as :data:`_TEXT_CUT`
+    because the record is past its bound (:func:`_past`). The caller charges the cost."""
+    if kind in _COUNTED or kind == _RESULT:
+        if not cut and _past(state, key, record, cost):
+            return False
+        if kind in _COUNTED and record.tools >= MAX_PARTS:
+            _bound(record, PART_LIMIT)
+            if not record.watched:
+                _leave(state, key, record)
+            return False
+        return True
+    if kind in _MARKS and record.watched:
+        return _keeps_mark(record, kind)
+    return not _past_text(state, key, record, cost)
+
+
+def _keeps_mark(record: _Turn, kind: str) -> bool:
+    """Whether a watched *record* keeps one more segment mark of *kind*.
+
+    The rule: a drop withdraws only text recorded after the last kept cut, and text the
+    record holds is never withdrawn because a cut is missing. So a mark costs nothing
+    toward :data:`MAX_TEXT_CHARS` and is never refused for it; once the record takes
+    no more text, a mark is kept only while text came since the last kept mark (else
+    it changes nothing). At :data:`MAX_PARTS` marks one more mark is kept to close that
+    text, and the record then takes no more text and no more marks. A drop refused
+    after that leaves its withdrawn text in the record, in a turn already
+    ``incomplete``: losing recorded text is worse."""
+    if record.closed:
+        return False
+    if record.marks >= MAX_PARTS:
+        record.closed = True
+        _bound(record, PART_LIMIT)
+        _full(record)
+        return record.open_text
+    if not record.open_text and (record.full or kind == _DROP):
+        # A drop with no text since the last mark withdraws nothing.
+        return False
+    return True
 
 
 def _add(
-    state: Any, key: str, kind: str, text: str = "", *, payload: Any = None, size: int = 0
+    state: Any,
+    key: str,
+    kind: str,
+    text: str = "",
+    *,
+    payload: Any = None,
+    size: int = 0,
+    cut: bool = False,
 ) -> bool:
     """Append one part to the record of slot *key*: *text*, or *payload* costing *size*
-    characters. Whether it was appended; never raises."""
+    characters (*cut*: see :func:`_fits`). Whether it was appended; never raises."""
     try:
         record = running(state, key)
         if record is None or record.result is not None:
             return False
-        if payload is None and not (text or kind in (_CUT, _DROP)):
+        if payload is None and not (text or kind in _MARKS):
             return False
         cost = (len(text) or 1) if payload is None else max(size, 1)
-        if not _fits(state, key, record, cost):
+        if not _fits(state, key, record, kind, cost, cut=cut):
             return False
-        if payload is None:
+        if kind in _MARKS and record.watched:
+            # Free for a watched record (:func:`_keeps_mark`); MAX_PARTS bounds them.
+            record.add(kind, text, 0)
+        elif payload is None:
             record.add(kind, text)
         else:
             record.add(kind, payload, cost)
@@ -320,6 +547,23 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _label(record: _Turn, value: object, *, shown: bool = True) -> str:
+    """*value*'s text, cut to :data:`LABEL_MAX` on a watched *record*, whose reason is
+    then :data:`TEXT_LIMIT` when the output *shown* it. A record nobody watches keeps it
+    whole, as its text bound already guards its memory."""
+    text = _text(value)
+    if len(text) <= LABEL_MAX or not record.watched:
+        return text
+    if shown:
+        _bound(record, TEXT_LIMIT)
+    return text[: LABEL_MAX - len(_LABEL_CUT)] + _LABEL_CUT
+
+
+def _title_cut(record: _Turn, value: object) -> bool:
+    """Whether :func:`_label` cuts the title *value* on *record*."""
+    return record.watched and len(_text(value)) > LABEL_MAX
+
+
 def note_tool_call(state: Any, key: str, frame: dict[str, Any]) -> None:
     """A ``tool_call`` frame of slot *key* went out, with its redacted texts: the call
     opens, or a refining frame names its fields anew. Never raises."""
@@ -328,23 +572,63 @@ def note_tool_call(state: Any, key: str, frame: dict[str, Any]) -> None:
         record = running(state, key)
         if record is None or not isinstance(call, str) or not call or call in record.done:
             return
+        if _id_key(call) in record.left_out:
+            return
+        if len(call) > LABEL_MAX and record.watched:
+            # Not kept, nor its call: it is left out, and counted once.
+            _bound(record, PART_LIMIT)
+            _leave_out(record, call)
+            return
         named = {
-            "server": _text(frame.get("mcp_server")),
-            "tool_name": _text(frame.get("tool_name")),
-            "title": _text(frame.get("tool")),
+            "server": _label(record, frame.get("mcp_server")),
+            "tool_name": _label(record, frame.get("tool_name")),
+            # A shell call's title is its whole command; it is cut to bound memory.
+            "title": _label(record, frame.get("tool"), shown=False),
             "arguments": _text(frame.get("input_preview")),
         }
         known = record.calls.get(call)
         # A refining frame keeps what it leaves out, as the dashboard merges it.
         merged = {k: named[k] or (known or {}).get(k, "") for k in _CALL_FIELDS}
+        if not merged["tool_name"] and _title_cut(record, frame.get("tool")):
+            # The title is the item's name only when the call has no tool name.
+            _bound(record, TEXT_LIMIT)
+        if merged == known:
+            return
+        size = len(call) + sum(len(v) for v in merged.values())
+        cut = record.watched and _past_tools(record, size)
+        if cut:
+            merged["arguments"] = (
+                known["arguments"] if known else _TEXT_CUT if merged["arguments"] else ""
+            )
+            size = len(call) + sum(len(v) for v in merged.values())
         if merged == known:
             return
         part = {"call": call, **merged}
-        size = len(call) + sum(len(v) for v in merged.values())
-        if _add(state, key, _CALL, payload=part, size=size):
+        if _add(state, key, _CALL, payload=part, size=size, cut=cut):
             record.calls[call] = merged
+        elif known is None and record.bounded is not None:
+            # Left out past a bound: its later frames and its result are left out too.
+            _leave_out(record, call)
     except Exception as exc:  # noqa: BLE001 - the broadcast never fails for it
         logger.warning("Crew API chat stream call not fed: %s", type(exc).__name__)
+
+
+def _id_key(call: str) -> str:
+    """How :attr:`_Turn.left_out` holds *call*: a digest of an id past :data:`LABEL_MAX`."""
+    if len(call) <= LABEL_MAX:
+        return call
+    import hashlib
+
+    return "#" + hashlib.sha256(call.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _leave_out(record: _Turn, call: str) -> None:
+    """Count the tool call *call* left out, once while :attr:`_Turn.left_out` has room."""
+    record.omitted += 1
+    if len(record.left_out) < MAX_PARTS:
+        record.left_out.add(_id_key(call))
+    # shortcut: past MAX_PARTS left-out ids a refining frame of a call not kept counts
+    # it again; keep a bounded digest of the ids if real turns ever get there.
 
 
 def note_tool_result(state: Any, key: str, frame: dict[str, Any]) -> None:
@@ -364,17 +648,26 @@ def note_tool_result(state: Any, key: str, frame: dict[str, Any]) -> None:
             if output and output != held:
                 # Only the latest is kept, so only the change is charged.
                 cost = len(output) - len(held) if held is not None else len(call) + len(output)
-                if _fits(state, key, record, cost):
-                    record.size += cost
+                if not _past(state, key, record, cost):
+                    if record.watched:
+                        record.tool_size += cost
+                    else:
+                        record.size += cost
                     record.outputs[call] = output
             return
         if held is not None:
             # The result part holds the output now and is charged for it below.
             del record.outputs[call]
-            record.size -= len(call) + len(held)
+            if record.watched:
+                record.tool_size -= len(call) + len(held)
+            else:
+                record.size -= len(call) + len(held)
         output = output or held or ""
+        cut = record.watched and _past_tools(record, len(call) + len(output))
+        if cut and output:
+            output = _TEXT_CUT
         part = {"call": call, "output": output}
-        if _add(state, key, _RESULT, payload=part, size=len(call) + len(output)):
+        if _add(state, key, _RESULT, payload=part, size=len(call) + len(output), cut=cut):
             record.done.add(call)
     except Exception as exc:  # noqa: BLE001 - the broadcast never fails for it
         logger.warning("Crew API chat stream result not fed: %s", type(exc).__name__)
@@ -404,7 +697,8 @@ def note_approval(
     state: Any, slot: Any, request_id: str, lookup: Lookup, *, now: bool = False
 ) -> None:
     """The chat's native approval card registered *request_id*. Its id is read with
-    *lookup* when a reader reaches it, or at once when *now*. Never raises."""
+    *lookup* at once when *now* or the record is watched, else when a reader reaches
+    it. Never raises."""
     try:
         record = running(state, slot.key)
         if record is None or record.result is not None:
@@ -414,18 +708,39 @@ def note_approval(
             return
         from kiro_crew.dashboard.crew_api_approvals import PENDING_ARGUMENTS_MAX
 
-        server, name = _text(meta.get("mcp_server")), _text(meta.get("tool_name"))
+        server, name = _label(record, meta.get("mcp_server")), _label(record, meta.get("tool_name"))
+        title = _label(record, meta.get("tool_title"), shown=False)
+        if not name and _title_cut(record, meta.get("tool_title")):
+            # The title is the item's name only when the request has no tool name.
+            _bound(record, TEXT_LIMIT)
+        arguments = _text(meta.get("tool_input"))
+        if not record.watched:
+            # The bound the Owner approval list gives the same request's input. A watched
+            # record keeps it whole: its text bound guards its memory, and the answer
+            # cuts it to TOOL_TEXT_MAX with a mark (crew_api_response_feed).
+            arguments = arguments[:PENDING_ARGUMENTS_MAX]
         ask = _Ask(
             record=record,
             request_id=request_id,
             server_label=server or BUILTIN,
-            name=name or _text(meta.get("tool_title")),
-            # The bound the Owner approval list gives the same request's input.
-            arguments=_text(meta.get("tool_input"))[:PENDING_ARGUMENTS_MAX],
+            name=name or title,
+            arguments=arguments,
             lookup=lookup,
+            tool_name=name,
         )
-        size = len(request_id) + len(ask.server_label) + len(ask.name) + len(ask.arguments)
-        if _add(state, slot.key, _ASK, payload=ask, size=size) and now:
+
+        def size() -> int:
+            return len(request_id) + len(ask.server_label) + len(ask.name) + len(ask.arguments)
+
+        cut = record.watched and _past_tools(record, size())
+        if cut and ask.arguments:
+            ask.arguments = _TEXT_CUT
+        if not _add(state, slot.key, _ASK, payload=ask, size=size(), cut=cut):
+            if record.bounded is not None:
+                record.omitted += 1
+        elif now or record.watched:
+            # Read while the request still waits: a quick answer ends it, an ended
+            # request is not listed, and a watched record's reader can be busy.
             ask.start()
     except Exception as exc:  # noqa: BLE001 - the prompt never fails for it
         logger.warning("Crew API chat stream approval not fed: %s", type(exc).__name__)
