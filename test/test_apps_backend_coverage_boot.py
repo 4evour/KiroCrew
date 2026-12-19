@@ -161,6 +161,41 @@ class TestBootResourceReconcile:
         assert boot_env["reconcile_skills"] == ["good"]
         assert boot_env["started"] == ["good"]
 
+    def test_the_worker_spec_takes_a_launch_line_the_reconcile_moved(
+        self, boot_env: dict[str, list[Any]], monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """The boot rebuild derives ``kirocrew-worker.json`` before the reconcile moves an
+        app's stdio server to the running interpreter, and the MCP broker builds the
+        worker's overlay from that file after the bind. A boot that moves nothing leaves
+        the file alone."""
+        from kiro_crew import agent
+        from kiro_crew.agent_files import AGENT_FILENAME, WORKER_AGENT_FILENAME
+
+        monkeypatch.setattr(agent, "kiro_agents_dir_path", lambda: tmp_path)
+        default, worker = tmp_path / AGENT_FILENAME, tmp_path / WORKER_AGENT_FILENAME
+        server = {"command": "/previous/install/bin/python", "args": ["-m", "srv"]}
+        spec = {"name": "kirocrew", "tools": ["@app:srv"], "mcpServers": {"app:srv": server}}
+        default.write_text(json.dumps(spec), encoding="utf-8")
+        agent._install_worker_agent()
+
+        def _register(_name: str) -> Any:
+            server["command"] = "/running/interpreter/bin/python3"
+            default.write_text(json.dumps(spec), encoding="utf-8")
+            return SimpleNamespace(errors=[])
+
+        monkeypatch.setattr("kiro_crew.apps.bridges.reconcile_enabled_app_resources", _register)
+        monkeypatch.setattr(bmod, "list_apps", lambda: [_app("app")])
+        bmod.start_enabled_app_backends()
+        launch = json.loads(worker.read_text(encoding="utf-8"))["mcpServers"]["app:srv"]
+        assert launch["command"] == "/running/interpreter/bin/python3"
+
+        derived = worker.stat()
+        bmod.start_enabled_app_backends()
+        assert (worker.stat().st_ino, worker.stat().st_mtime_ns) == (
+            derived.st_ino,
+            derived.st_mtime_ns,
+        )
+
     def test_registration_errors_are_surfaced_not_swallowed(
         self,
         boot_env: dict[str, list[Any]],

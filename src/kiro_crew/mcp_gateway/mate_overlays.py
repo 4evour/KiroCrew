@@ -392,6 +392,7 @@ def _write_each(
     out: MatePass,
     agents_dir: Path | None = None,
 ) -> None:
+    from kiro_crew import mate_worker
     from kiro_crew.agent_discovery import read_agent_spec_strict
     from kiro_crew.mate_config import mate_id_of_file
     from kiro_crew.mcp_gateway.rewriter import _overlay_names_collide
@@ -467,6 +468,10 @@ def _write_each(
         claimed.setdefault(overlay_name.casefold(), overlay_name)
         # The file's own ``name`` is not trusted for the identity: it is the id.
         spec["name"] = identity
+        # The Bot's worker launches an enabled app's server as the gateway registers
+        # it now, so its stub wraps that line, not the one the file recorded. No base:
+        # this overlay's entry for a base server is never injected (worker_overlay_spec).
+        mate_worker._use_registered_app_launch_lines({}, spec)
         wrapped = publish(spec, target_dir / overlay_name)
         if wrapped is None:
             out.incomplete = True
