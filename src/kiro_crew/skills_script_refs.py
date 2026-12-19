@@ -41,7 +41,7 @@ _REFERENCE_PATTERNS = (
     re.compile(rf"(?i)\b(?:run|execute|invoke)\s+`?({_NAME})"),
 )
 
-_FENCE = re.compile(r"^\s*(```|~~~)")
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 #: Bounds on the refused-script report a staged candidate's ``.meta.json``
 #: carries. The detail read refuses a ``.meta.json`` over its document cap
@@ -126,22 +126,30 @@ def reconcile_script_references(procedure_md: str, shipped: Iterable[str]) -> tu
     shipped_names = {str(n).strip() for n in shipped if str(n).strip()}
     missing: list[str] = []
     out: list[str] = []
-    in_fence = False
+    # The open fence's run, "" outside a fence. Only a run of the same
+    # character at least as long, with nothing after it, closes it, so a
+    # fence shown inside a fenced template stays fenced text. A fence line is
+    # never read for citations, whether it opens, closes or neither.
+    opener = ""
     fence_markers: list[str] = []
     for line in procedure_md.split("\n"):
-        if _FENCE.match(line):
+        fence = _FENCE.match(line)
+        if fence:
             out.append(line)
-            if in_fence and fence_markers:
-                out.append(" ".join(fence_markers))
-                fence_markers = []
-            in_fence = not in_fence
+            if not opener:
+                opener = fence.group(1)
+            elif fence.group(1).startswith(opener) and not line[fence.end() :].strip():
+                if fence_markers:
+                    out.append(" ".join(fence_markers))
+                    fence_markers = []
+                opener = ""
             continue
         absent = [n for n in _cited_names(line) if n not in shipped_names]
         for name in absent:
             if name not in missing:
                 missing.append(name)
         markers = [marker_for(n) for n in absent if marker_for(n) not in line]
-        if in_fence:
+        if opener:
             fence_markers.extend(m for m in markers if m not in fence_markers)
             out.append(line)
         elif markers:
