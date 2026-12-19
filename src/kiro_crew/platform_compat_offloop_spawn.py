@@ -42,7 +42,7 @@ import threading
 import types
 import warnings
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from kiro_crew.enqueue_only_pool import EnqueueOnlyThreadPoolExecutor
 from kiro_crew.platform_compat_native import IS_WINDOWS
@@ -385,6 +385,31 @@ if not IS_WINDOWS:
         # do that for a loop from a factory, so the factory does.
         asyncio.set_event_loop(loop)
         return loop
+
+
+async def create_subprocess_command_line(
+    command_line: str,
+    *,
+    stdin: Any = None,
+    stdout: Any = None,
+    stderr: Any = None,
+    limit: int,
+    **kwargs: Any,
+) -> asyncio.subprocess.Process:
+    """``asyncio.create_subprocess_exec`` for one whole Windows command line.
+
+    ``create_subprocess_exec`` joins its argv with ``subprocess.list2cmdline``, whose
+    ``\\"`` ``cmd.exe`` does not read, so a line already written for its program
+    (``shell_quoting.WindowsCommandLine``) goes to the running loop's subprocess
+    transport as it is, which hands a ``str`` to ``CreateProcess`` unchanged. On the
+    gateway's loop the child is built off the loop like every other spawn.
+    """
+    loop = asyncio.get_running_loop()
+    protocol = asyncio.subprocess.SubprocessStreamProtocol(limit=limit, loop=loop)
+    transport = await cast(Any, loop)._make_subprocess_transport(
+        protocol, command_line, False, stdin, stdout, stderr, 0, **kwargs
+    )
+    return asyncio.subprocess.Process(transport, protocol, loop)
 
 
 def gateway_loop_factory() -> Callable[[], asyncio.AbstractEventLoop] | None:

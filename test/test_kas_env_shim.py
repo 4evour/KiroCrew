@@ -416,7 +416,9 @@ def test_a_windows_launch_never_starts_a_file_from_the_working_directory(
     started: list[str] = []
 
     def _popen(argv, **_kwargs):
-        started.append(os.path.normcase(argv[0]))
+        # The stub fallback starts a .cmd head as one cmd.exe line that names it first.
+        head = argv.split(' /c ""', 1)[1].split('"', 1)[0] if isinstance(argv, str) else argv[0]
+        started.append(os.path.normcase(head))
         return _Proc(0)
 
     monkeypatch.setattr(subprocess, "Popen", _popen)
