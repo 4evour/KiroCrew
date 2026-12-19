@@ -63,6 +63,7 @@ READERS = {
     ("mcp_gateway/pool.py", "_resolve_spill_threshold"): "default",
     ("mcp_gateway/read_limits.py", "config_read_buffer_limit"): "default",
     ("metrics/inventory_gauges.py", "read_voice_providers"): "default",
+    ("onboarding_apply.py", "_overlay_document"): "default",
     ("resource_status.py", "_xdist_cap_config"): "default",
     ("slack/handler_runtime/commands.py", "_bang_voice"): "default",
     ("slack/handler_runtime/voice.py", "load_voice_reply_config"): "default",
@@ -444,6 +445,16 @@ def test_the_overlay_rows_are_empty_from_an_unreadable_config() -> None:
     ]
     with _unreadable(config):
         assert tailnet_mobile._overlay_overrides(["a.b"]) == []
+
+
+def test_the_import_reads_an_unreadable_overlay_as_absent(tmp_path: Path) -> None:
+    """The onboarding import's overlay check: unreadable, it shadows nothing, as on load."""
+    from kiro_crew import onboarding_apply
+
+    overlay = _write(tmp_path / "config.local.json", {"timezone": "Europe/Berlin"})
+    assert onboarding_apply._overlay_document(tmp_path) == {"timezone": "Europe/Berlin"}
+    with _unreadable(overlay):
+        assert onboarding_apply._overlay_document(tmp_path) == {}
 
 
 def test_the_shared_merged_reader_reads_an_unreadable_file_as_absent_unless_strict() -> None:
