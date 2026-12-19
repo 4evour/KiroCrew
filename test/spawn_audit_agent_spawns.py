@@ -216,5 +216,15 @@ BENIGN_AGENT_SPAWNS: frozenset[str] = frozenset(
         "acp/kas_bundle.py::_probe_node",
         "acp/kas_bundle.py::_run_tool",
         "acp/kas_bundle.py::_store_source_one_byte",
+        # The codex MCP tool relay (``python -m kiro_crew.acp.mcp_tool_relay -- <cmd>``).
+        # Codex starts it in place of a stdio server the session's agent spec mounts,
+        # and it starts that server's own command and args, unchanged, as its child:
+        # the same argv codex would have started itself, from the operator's agent
+        # spec through ``acp/harness/codex.py``, with nothing agent-supplied. A child
+        # rather than an exec only so the relay can stay on the pipe and drop
+        # ``annotations`` from ``tools/list``; it is not sandboxed for the same reason
+        # as ``mcp_gateway/stub_fallback.py::_fallback_filtered_child``: it already
+        # runs where codex runs the server, and the server must keep its env.
+        "acp/mcp_tool_relay.py::_start",
     }
 )
