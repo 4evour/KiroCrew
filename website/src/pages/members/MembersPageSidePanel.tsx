@@ -67,6 +67,9 @@ import { type MembersPageDrawers } from './useMembersPageDrawers'
 import { type MembersPageLayout } from './useMembersPageLayout'
 import { type MembersPageNavigation } from './useMembersPageNavigation'
 import { isWakeKey, isWakeOf } from '../../lib/crewWorkers'
+import { lookupClosedSession, openClosedSession } from '../../lib/openClosedSession'
+import type { ClosedSessionActions } from '../../components/markdown/contexts'
+import { useAppDispatch } from '../../store'
 
 /** The chat side panel's right-dock mount preset — module-pure, so one
  *  constant serves every render. */
@@ -511,6 +514,24 @@ export function useMembersPageSidePanel({
     if (!schedAtStakeRef.current()) { openSessionOnChatPage(key); return }
     void schedGuardRef.current().then((ok) => { if (ok) openSessionOnChatPage(key) })
   }, [openSessionOnChatPage, schedAtStakeRef, schedGuardRef])
+  // A link to a CLOSED session (#55751): looked up the way the chat page looks it
+  // up, and its click resumes the session, then leaves for `/chat` (a bare `?sid=`
+  // names no open session there). It asks first, like the exit above, so a kept
+  // draft resumes nothing. A later click, or leaving this page, supersedes a click
+  // whose check is still running.
+  const dispatch = useAppDispatch()
+  const closedClickRef = useRef(0)
+  useEffect(() => () => { closedClickRef.current += 1 }, [])
+  const closedSessionActions = useMemo<ClosedSessionActions>(() => ({
+    lookup: lookupClosedSession,
+    open: async (session) => {
+      const click = ++closedClickRef.current
+      if (schedAtStakeRef.current() && !(await schedGuardRef.current())) return 'superseded'
+      const outcome = await openClosedSession({ ...session, leaveSplit: true }, dispatch, showActionError, () => click === closedClickRef.current)
+      if (outcome === 'opened') navigate('/chat')
+      return outcome
+    },
+  }), [dispatch, navigate, schedAtStakeRef, schedGuardRef, showActionError])
   const drivingSessions = useMemo(() => {
     if (!activeMemberKey) return []
     // Every session in the mate's tree, by the server's own `mate_root` stamp: an
@@ -592,7 +613,7 @@ export function useMembersPageSidePanel({
     dashboardVisitedFor, closeOverlay, sidePanelOnScreen,
     sidePanelHiddenNow, actionError, setActionError, actionInfo, showActionError, revealPanelAfterOpen, openArtifact,
     openFile, openWorkingTreeDiff, saveFile, submitComments, runInTerminalScope, openFileGuarded, openFolderGuarded, openArtifactGuarded,
-    openSessionGuarded, drivingSessions, openPanelSession, setOpenPanelSession, openSessionInPanel, slotsLoaded,
+    openSessionGuarded, closedSessionActions, drivingSessions, openPanelSession, setOpenPanelSession, openSessionInPanel, slotsLoaded,
     panelSessionFocused, setPanelSessionFocused, browserFollowKeys, browserFollowTitles, watchSessionBrowser,
     dashboardPreviewLink, focusPanelTab, leaveDashboardPreview, requestCloseOverlay, activeTabId,
     ...historySearch,

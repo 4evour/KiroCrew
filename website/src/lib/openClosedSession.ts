@@ -3,6 +3,16 @@ import { i18nT } from '../i18n/t'
 import type { AppDispatch, RootState } from '../store'
 import { resumeFromHistory } from '../store/chatSlice'
 
+/** A closed-session chip's background lookup of one key (`ClosedSessionCtx.lookup`):
+ *  null when no such session exists. A failed read rejects and shows nothing here,
+ *  since the reader asked for nothing yet; the chip stays live and its click shows
+ *  the inline notice. The title stays raw ('' when untitled): the chip caches the
+ *  row for the page's life and localizes the label at render. */
+export async function lookupClosedSession(key: string): Promise<{ key: string; title: string } | null> {
+  const row = await api.sessionMeta(key)
+  return row ? { key: row.key, title: row.title || '' } : null
+}
+
 /** Recheck a closed session on a click. A failed lookup is not proof of deletion.
  *  `superseded`: a later pick owns the pane (`stillCurrent`), so nothing was
  *  resumed and nothing failed. */
