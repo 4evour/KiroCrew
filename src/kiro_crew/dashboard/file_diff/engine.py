@@ -70,8 +70,9 @@ from kiro_crew.security.text_redaction import _CRED_CLASS
 
 logger = logging.getLogger(__name__)
 
-#: Bumped when anything the engine writes changes shape, so old entries miss.
-ENGINE_VERSION = "3"
+#: Bumped when anything the engine or a normalizer writes changes shape, so old
+#: entries miss.
+ENGINE_VERSION = "5"
 DEADLINE_BASE_SECS = 10.0
 DEADLINE_PER_MB_SECS = 1.0
 #: The same, for a request whose sides go through a credential pass. The pass and

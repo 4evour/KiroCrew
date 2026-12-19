@@ -87,16 +87,57 @@ def _block(text: str) -> str:
     return text if not text or text.endswith("\n") else text + "\n"
 
 
+def _cell_block(text: str) -> str:
+    """A notebook text as its own lines: one newline is always added after it.
+
+    So a text with a final newline reads as one more (empty) line than the same
+    text without it, and a stream output gaining a final newline is a change.
+    """
+    return text + "\n" if text else ""
+
+
+def _write_attachments(cell: dict, sink: Sink) -> None:
+    """A markdown cell's ``attachments``: one ``[attachment <name>: mime, summary]`` per payload.
+
+    An image pasted into a markdown cell is stored here, under the name the source
+    refers to, so replacing it keeps the source as it was. The name is written as a
+    JSON string; when quoting changes it, the audience's pass masks the name first,
+    since the pass would not read the escaped text as the credential. Each row goes
+    to the sink as it is made, so the output cap and the deadline hold per row.
+    """
+    redact = sink.redact
+    redacted = redact is not None
+    attachments = cell.get("attachments")
+    if not isinstance(attachments, dict):
+        return
+    for name in sorted(attachments, key=str):
+        sink.check()
+        bundle = attachments[name]
+        raw = str(name)
+        label = json.dumps(raw, ensure_ascii=False)
+        if redact is not None and label[1:-1] != raw:
+            label = json.dumps(redact(raw), ensure_ascii=False)
+        if not isinstance(bundle, dict):
+            bundle = {"": bundle}
+        for mime in sorted(bundle, key=str):
+            # nbformat stores every attachment payload base64 encoded.
+            summary = _payload_summary(str(mime), bundle[mime], redacted=redacted, encoded=True)
+            sink.write(f"[attachment {label}: {mime}, {summary}]\n")
+
+
 _JSON_MIME = re.compile(r"application/(?:[^/\s]*\+)?json")
 
 
-def _payload_summary(mime: str, value: Any, *, redacted: bool = False) -> str:
+def _payload_summary(
+    mime: str, value: Any, *, redacted: bool = False, encoded: bool = False
+) -> str:
     """``N bytes, crc XXXXXXXX`` for a notebook output payload.
 
     The size is the bytes it holds (base64 decoded, text encoded). The CRC-32 of the
     stored form is what shows an edit that keeps the size, such as an SVG fill
     changing from ``red`` to ``tan``; a base64 image is hashed without its line breaks,
-    so re-wrapping it is no change. For a redacted audience the CRC is keyed
+    so re-wrapping it is no change. With *encoded* (an attachment, base64 by nbformat) the size of any
+    text payload is its decoded size. For a redacted audience the CRC is keyed
     (:mod:`fingerprint`), so it is no fingerprint of a payload the pass may have masked.
     """
     lines_of_text = isinstance(value, list) and all(isinstance(part, str) for part in value)
@@ -115,6 +156,9 @@ def _payload_summary(mime: str, value: Any, *, redacted: bool = False) -> str:
     if mime.startswith("image/") and mime != "image/svg+xml":
         text = "".join(text.split())
         size = max(0, len(text) * 3 // 4 - text[-2:].count("="))
+    elif encoded and not is_data:
+        data = "".join(text.split())
+        size = max(0, len(data) * 3 // 4 - data[-2:].count("="))
     else:
         size = len(text.encode("utf-8", errors="replace"))
     # The kind of payload is hashed too: the array ``[1, 23]`` and the string ``"[1, 23]"``
@@ -144,7 +188,7 @@ _LEGACY_NON_PAYLOAD_KEYS = frozenset(
 def _output_lines(output: dict, *, redacted: bool = False) -> str:
     kind = str(output.get("output_type", ""))
     if kind == "stream":
-        return f"--- output: stream ({output.get('name', 'stdout')})\n" + _block(
+        return f"--- output: stream ({output.get('name', 'stdout')})\n" + _cell_block(
             _joined(output.get("text"))
         )
     if kind in ("error", "pyerr"):
@@ -152,7 +196,7 @@ def _output_lines(output: dict, *, redacted: bool = False) -> str:
         # the same exception name and value.
         return (
             f"--- output: error\n{output.get('ename', '')}: {output.get('evalue', '')}\n"
-            + _block(_traceback_text(output.get("traceback")))
+            + _cell_block(_traceback_text(output.get("traceback")))
         )
     data = output.get("data")
     if not isinstance(data, dict):
@@ -167,7 +211,7 @@ def _output_lines(output: dict, *, redacted: bool = False) -> str:
     lines = [f"--- output: {kind}\n"]
     for mime in sorted(data):
         if mime == "text/plain":
-            lines.append(_block(_joined(data[mime])))
+            lines.append(_cell_block(_joined(data[mime])))
         else:
             lines.append(f"[{mime}, {_payload_summary(mime, data[mime], redacted=redacted)}]\n")
     return "".join(lines)
@@ -200,11 +244,13 @@ def write_notebook(src: Path, sink: Sink, *, outputs: bool) -> None:
         if not isinstance(cell, dict):
             continue
         source = cell.get("source", cell.get("input"))
-        sink.write(f"### [{index}] {cell.get('cell_type', 'code')}\n{_block(_joined(source))}")
+        redacted = sink.redact is not None
+        sink.write(f"### [{index}] {cell.get('cell_type', 'code')}\n{_cell_block(_joined(source))}")
+        _write_attachments(cell, sink)
         if outputs:
             for output in cell.get("outputs") or []:
                 if isinstance(output, dict):
-                    sink.write(_output_lines(output, redacted=sink.redact is not None))
+                    sink.write(_output_lines(output, redacted=redacted))
         sink.write("\n")
 
 

@@ -422,6 +422,8 @@ def _tar_entries(src: Path, sink: Sink) -> list[tuple[str, int, str, str, str]]:
 def write_listing(src: Path, sink: Sink) -> None:
     """``name<TAB>size<TAB>crc<TAB>type mode[<TAB>-> target]`` per entry, sorted by name.
 
+    Entries with the same name keep the order the archive stores them in.
+
     The columns after the crc are the type and Unix mode, and a symbolic or hard
     link's target. A tar entry that is not a regular file has crc ``-``, and so
     has a sparse member: its holes expand to far more bytes than the archive
@@ -436,7 +438,9 @@ def write_listing(src: Path, sink: Sink) -> None:
     rows: list[tuple[str, int, str, str, str]] = (
         [(*entry, "") for entry in _zip_entries(src, sink)] if is_zip else _tar_entries(src, sink)
     )
-    rows.sort()
+    # By name alone, and stable: two entries with one path keep the archive's
+    # order (the later one is what an extract leaves), so swapping them is a change.
+    rows.sort(key=lambda row: row[0])
     for count, (name, size, crc, attrs, target) in enumerate(rows):
         if count % 4096 == 0:
             sink.check()

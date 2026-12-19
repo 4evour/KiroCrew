@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import tarfile
 import time
 import zipfile
@@ -379,7 +380,7 @@ def test_notebook_cells_outputs(tmp_path):
     assert out == (
         "### [1] markdown\n# Title\ntext\n\n"
         "### [2] code\nprint(1)\n"
-        "--- output: stream (stdout)\n1\n"
+        "--- output: stream (stdout)\n1\n\n"
         f"--- output: display_data\n[image/png, 100 bytes, crc {png_crc:08x}]\n<Figure>\n"
         "--- output: error\nValueError: bad\n\n"
     )
@@ -987,3 +988,121 @@ def test_a_view_the_kind_has_not_is_unsupported(tmp_path):
     src.write_text("x", encoding="utf-8")
     result, _out = _norm("text", "listing", src, tmp_path)
     assert (result.ok, result.reason) == (False, "unsupported")
+
+
+def _cells_of(tmp_path: Path, name: str, cells: list, view: str = "cells") -> str:
+    src = tmp_path / f"{name}.ipynb"
+    src.write_text(json.dumps({"nbformat": 4, "cells": cells}), encoding="utf-8")
+    result, out = _norm("notebook", view, src, tmp_path)
+    assert result.ok
+    return out
+
+
+def test_a_replaced_markdown_attachment_is_a_change(tmp_path):
+    def cell(pixel: bytes) -> dict:
+        png = base64.b64encode(b"\x89PNG" + pixel).decode()
+        return {
+            "cell_type": "markdown",
+            "source": "![plot](attachment:plot.png)",
+            "attachments": {"plot.png": {"image/png": png}},
+        }
+
+    before = _cells_of(tmp_path, "one", [cell(b"\x01")])
+    after = _cells_of(tmp_path, "two", [cell(b"\x02")])
+    assert '[attachment "plot.png": image/png, 5 bytes, crc ' in before
+    assert before != after
+
+
+def test_a_text_gaining_a_final_newline_is_a_change(tmp_path):
+    def stream(text: str) -> dict:
+        return {
+            "cell_type": "code",
+            "source": "run()",
+            "outputs": [{"output_type": "stream", "name": "stdout", "text": text}],
+        }
+
+    view = "cells_outputs"
+    assert _cells_of(tmp_path, "a", [stream("done")], view) != _cells_of(
+        tmp_path, "b", [stream("done\n")], view
+    )
+    code = {"cell_type": "code", "outputs": []}
+    assert _cells_of(tmp_path, "c", [{**code, "source": "x"}]) != _cells_of(
+        tmp_path, "d", [{**code, "source": "x\n"}]
+    )
+
+
+def test_two_entries_with_one_path_keep_their_order(tmp_path):
+    def listing(name: str, bodies: list[bytes]) -> str:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for body in bodies:
+                info = tarfile.TarInfo("same.txt")
+                info.size = len(body)
+                tf.addfile(info, io.BytesIO(body))
+        src = tmp_path / f"{name}.tar"
+        src.write_bytes(buf.getvalue())
+        result, out = _norm("archive", "listing", src, tmp_path)
+        assert result.ok
+        return out
+
+    forward = listing("forward", [b"aa", b"bb"])
+    assert forward.splitlines()[1].endswith("\t" + "- 0644")
+    assert forward != listing("reversed", [b"bb", b"aa"])
+
+
+def test_an_escaped_attachment_name_is_masked_before_it_is_quoted(tmp_path):
+    name = 'plot "x".png'
+    cell = {
+        "cell_type": "markdown",
+        "source": "![p](attachment:p)",
+        "attachments": {name: {"image/png": base64.b64encode(b"\x89PNG").decode()}},
+    }
+    src = tmp_path / "a.ipynb"
+    src.write_text(json.dumps({"nbformat": 4, "cells": [cell]}), encoding="utf-8")
+    dst = tmp_path / "out.txt"
+    result = normalize_to_file(
+        "notebook",
+        "cells",
+        src,
+        dst,
+        deadline=time.monotonic()
+        + FALLBACK_TIMEOUT_SECS,  # flake-ok: bounded below the per-test timeout
+        cell_redactor=lambda text: text.replace(name, "MASKED"),
+    )
+    assert result.ok
+    out = dst.read_text(encoding="utf-8")
+    assert '[attachment "MASKED": image/png, ' in out and "plot" not in out
+
+
+def test_a_pdf_attachment_reports_its_decoded_size(tmp_path):
+    pdf = base64.b64encode(b"%PDF-1.4\n" + b"x" * 3063).decode()  # 3,072 bytes
+    cell = {
+        "cell_type": "markdown",
+        "source": "![doc](attachment:doc.pdf)",
+        "attachments": {"doc.pdf": {"application/pdf": pdf}},
+    }
+    out = _cells_of(tmp_path, "pdf", [cell])
+    assert '[attachment "doc.pdf": application/pdf, 3072 bytes, crc ' in out
+
+
+def test_attachment_rows_past_the_output_cap_stop_before_the_rest_are_built(tmp_path, monkeypatch):
+    from kiro_crew.dashboard.file_diff import formats_docs
+
+    built: list[str] = []
+    real = formats_docs._payload_summary
+
+    def counting(*args, **kwargs):
+        built.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(formats_docs, "_payload_summary", counting)
+    attachments = {f"a{i:03d}.png": {"image/png": "AAAA"} for i in range(200)}
+    cell = {"cell_type": "markdown", "source": "x", "attachments": attachments}
+    src = tmp_path / "many.ipynb"
+    src.write_text(json.dumps({"nbformat": 4, "cells": [cell]}), encoding="utf-8")
+    out = io.StringIO()
+    sink = formats_docs.Sink(out, math.inf, max_chars=2000)
+    with pytest.raises(formats_docs.NormalizeStop) as stop:
+        formats_docs.write_notebook(src, sink, outputs=False)
+    assert stop.value.reason == "too_large"
+    assert 0 < len(built) < 100
