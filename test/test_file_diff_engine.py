@@ -195,7 +195,7 @@ def test_past_the_deadline_the_reason_is_timeout(repo: Path, monkeypatch) -> Non
     f = _commit(repo, "a.txt", b"a\n")
     f.write_bytes(b"b\n")
     past = -1.0  # an already-past deadline forces the timeout path, nothing waits
-    monkeypatch.setattr(engine, "deadline_secs", lambda *_args: past)  # flake-ok: past instant
+    monkeypatch.setattr(engine, "deadline_secs", lambda *_a, **_kw: past)  # flake-ok: past instant
     s = engine.compute(_req(f))
     assert (s["status"], s["reason"]) == ("error", "timeout")
     assert s["diff_id"] == "" or cache.entry(s["diff_id"]) is None
@@ -208,7 +208,7 @@ def test_a_large_base_is_copied_under_its_own_size_s_deadline(repo: Path, monkey
     f = _commit(repo, "a.txt", b"x" * 5000)
     f.write_bytes(b"y\n")
 
-    def budget(size: int, redacted: bool = False) -> float:
+    def budget(size: int, redacted: bool = False, raw_bytes: bool = False) -> float:
         # 100 s per byte makes each copy's budget identify its side's size.
         return 100.0 * size
 
@@ -1546,15 +1546,27 @@ def test_a_request_with_a_credential_pass_earns_the_larger_allowance() -> None:
     assert engine.deadline_secs(10 * 2**30, redacted=True) == 600.0
 
 
+def test_a_pass_over_raw_bytes_earns_its_own_allowance_while_it_fits_the_cap() -> None:
+    assert engine.deadline_secs(0, raw_bytes=True) == 10.0
+    assert engine.deadline_secs(4 * 2**20, raw_bytes=True) == 310.0
+    assert engine.deadline_secs(7 * 2**20, redacted=True, raw_bytes=True) == 535.0
+    # Past the cap the raw-bytes allowance is not given: it keeps the one it has without.
+    assert engine.deadline_secs(8 * 2**20, raw_bytes=True) == 18.0
+    assert engine.deadline_secs(8 * 2**20, redacted=True, raw_bytes=True) == 50.0
+    assert engine.deadline_secs(10 * 2**30, raw_bytes=True) == 600.0
+
+
 def test_the_deadline_of_a_diff_is_sized_for_its_credential_pass(repo: Path, monkeypatch) -> None:
     f = _commit(repo, "a.txt", b"a\n")
     f.write_bytes(b"b\n")
     asked: list[bool] = []
+    raw: list[bool] = []
     real = engine.deadline_secs
 
-    def spy(size: int, redacted: bool = False) -> float:
+    def spy(size: int, redacted: bool = False, **kw: bool) -> float:
         asked.append(redacted)
-        return real(size, redacted)
+        raw.append(kw.get("raw_bytes", False))
+        return real(size, redacted, **kw)
 
     monkeypatch.setattr(engine, "deadline_secs", spy)  # flake-ok: spy returns the real budget
     engine.compute(engine.DiffRequest(path=str(f), redactor=lambda text: text))
@@ -1562,6 +1574,35 @@ def test_the_deadline_of_a_diff_is_sized_for_its_credential_pass(repo: Path, mon
     asked.clear()
     engine.compute(engine.DiffRequest(path=str(f), redactor=None))
     assert asked and not any(asked)
+    assert not any(raw)  # a text view's pass reads text
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new", "view"),
+    [
+        ("a.db", b"\x00\x01\x02BIN\n", b"\x00\x01\x02BIN changed\n", "hex"),
+        ("a.png", _PNG, _PNG + b"\x00more", "media"),
+    ],
+    ids=["hex", "media"],
+)
+def test_a_credential_pass_over_raw_bytes_is_given_their_allowance(
+    repo: Path, monkeypatch, name: str, old: bytes, new: bytes, view: str
+) -> None:
+    # A pass over raw bytes costs far more per MiB than a text view's.
+    f = _commit(repo, name, old)
+    f.write_bytes(new)
+    raw: list[bool] = []
+    real = engine.deadline_secs
+
+    def spy(size: int, redacted: bool = False, **kw: bool) -> float:
+        raw.append(kw.get("raw_bytes", False))
+        return real(size, redacted, **kw)
+
+    monkeypatch.setattr(engine, "deadline_secs", spy)  # flake-ok: spy returns the real budget
+    s = engine.compute(_req(f, redactor=redact, view=view))
+
+    assert s["view"] == view and s.get("reason") is None, s
+    assert True in raw
 
 
 def test_identical_requests_share_one_job(monkeypatch) -> None:

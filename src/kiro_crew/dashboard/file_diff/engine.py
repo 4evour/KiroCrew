@@ -13,9 +13,11 @@ seeking, without recomputing.
 Each computation has a deadline of :data:`DEADLINE_BASE_SECS` plus
 :data:`DEADLINE_PER_MB_SECS` per MiB of the larger side
 (:data:`DEADLINE_PER_MB_REDACTED_SECS` when its sides go through a credential
-pass), at most :data:`DEADLINE_MAX_SECS`. Requests for the same file, base, view, audience and
-file state share one running job (:func:`submit`), which keeps running after the
-request that started it gives up waiting.
+pass, :data:`DEADLINE_PER_MB_RAW_BYTES_SECS` when that pass reads raw bytes and
+that allowance stays under the cap), at most :data:`DEADLINE_MAX_SECS`. Requests
+for the same file, base, view, audience and file state share one running job
+(:func:`submit`), which keeps running after the request that started it gives
+up waiting.
 """
 
 from __future__ import annotations
@@ -78,6 +80,12 @@ DEADLINE_PER_MB_SECS = 1.0
 #: the wide-text check read every byte of both sides: about 2.4 s per MiB of the
 #: larger side on the host that sized this, against about 0.1 s without a pass.
 DEADLINE_PER_MB_REDACTED_SECS = 5.0
+#: The same, for a pass over the sides' raw bytes (a ``hex`` dump, ``media``).
+#: Each side is read in every wide reading it may hold: with a dump's byte pass,
+#: its UTF-8 read-back and the dump's text pass that is 46 to 49 s per MiB of the
+#: larger side for two sides of a shared library, and 22 s for two sides of an
+#: image, on the host that sized this.
+DEADLINE_PER_MB_RAW_BYTES_SECS = 75.0
 DEADLINE_MAX_SECS = 600.0
 #: How long a finished job answers a repeat request before a new one recomputes.
 FINISHED_JOB_TTL_SECS = 30.0
@@ -170,14 +178,21 @@ _META_FILE = "meta.json"
 PAGE_MAX_BYTES = 16 * 1024 * 1024
 
 
-def deadline_secs(size_bytes: int, redacted: bool = False) -> float:
+def deadline_secs(size_bytes: int, redacted: bool = False, raw_bytes: bool = False) -> float:
     """The time one diff may take, given its larger side's size.
 
     *redacted* says the sides go through a credential pass, which earns the
-    larger per-MiB allowance.
+    larger per-MiB allowance. *raw_bytes* says a pass reads the sides' raw
+    bytes, which earns its own while that stays under :data:`DEADLINE_MAX_SECS`:
+    past it the diff keeps the allowance it has without, so a pass the cap may
+    not cover does not hold a worker for the whole cap.
     """
+    mib = size_bytes / 2**20
+    raw = DEADLINE_BASE_SECS + DEADLINE_PER_MB_RAW_BYTES_SECS * mib
+    if raw_bytes and raw <= DEADLINE_MAX_SECS:
+        return raw
     per_mb = DEADLINE_PER_MB_REDACTED_SECS if redacted else DEADLINE_PER_MB_SECS
-    return min(DEADLINE_MAX_SECS, DEADLINE_BASE_SECS + per_mb * size_bytes / 2**20)
+    return min(DEADLINE_MAX_SECS, DEADLINE_BASE_SECS + per_mb * mib)
 
 
 def valid_base(base: str) -> bool:
@@ -441,19 +456,18 @@ def _wide_flagged(
     return any(_refused(text, redactor) for text in scan.step(block))
 
 
-def _utf8_left_after_byte_pass(window: bytes, redactor: Callable[[str], str]) -> bool:
-    """Whether *window*, read as UTF-8, still holds what *redactor* masks after the byte pass.
+def _utf8_left_after_byte_pass(masked: bytes, redactor: Callable[[str], str]) -> bool:
+    """Whether a step of the byte pass's output, read as UTF-8, still holds what *redactor* masks.
 
     The byte pass reads each byte as one Latin-1 character, so a credential
     whose UTF-8 form holds a multi-byte character (an invisible joiner inside a
-    key name) reads as other characters there and is not masked. The window is
-    put through that pass and read back as UTF-8: anything still masked would
-    reach the dump. Both reads call *redactor* as the byte pass does.
+    key name) reads as other characters there and is not masked. Its output is
+    read back as UTF-8, a step at a time, so each side goes through the byte
+    pass once: anything still masked would reach the dump.
     """
-    if window.isascii():
+    if masked.isascii():
         return False  # the two readings are the same characters
-    passed = redactor(window.decode("latin-1"))
-    left = passed.encode("latin-1", errors="replace").decode("utf-8", errors="replace")
+    left = masked.decode("utf-8", errors="replace")
     return redactor(left) != left
 
 
@@ -526,16 +540,14 @@ def _vet_byte_side(side: Side, req: DiffRequest, deadline: float) -> None:
     NUL bytes and matches nothing, and its bytes would reach the dump unmasked.
     The delivery gates' wide-text detector finds it; a flagged side is refused
     rather than shown, for every audience that needs the core credential pass.
-    A UTF-8 credential the byte pass cannot see (:func:`_utf8_left_after_byte_pass`)
-    is refused the same way, for every audience with a pass.
+    A UTF-8 credential the byte pass cannot see is refused after that pass
+    instead (:func:`_utf8_left_after_byte_pass`), for every audience with a pass.
     """
     if side.raw is None or side.size == 0 or req.redactor is None:
         return
     scan = wide_text.Scan()
     for window, block in _raw_windows(side.raw, deadline):
-        if _wide_flagged(window, block, scan, req.redactor) or _utf8_left_after_byte_pass(
-            window, req.redactor
-        ):
+        if _wide_flagged(window, block, scan, req.redactor):
             raise DiffRefusal("unsupported", "wide_credential_detected")
 
 
@@ -719,11 +731,13 @@ def _compute_into(
     kind = formats.detect_kind(req.path, _head_bytes(new, old))
     views = _views(kind)
     view = req.view if req.view in views else views[0]
-    # A byte view's pass costs more per MiB than the larger allowance covers, so
-    # it keeps the plain one: a diff that cannot finish does not hold a worker
-    # five times as long.
+    # Once the raw-bytes allowance would pass the cap, a byte view keeps the plain
+    # one, as the larger one would not cover its pass either: a diff that cannot
+    # finish in it does not hold a worker five times as long.
     deadline = started + deadline_secs(
-        max(old.size, new.size, req.size_hint), redacted and view not in _BYTE_VIEWS
+        max(old.size, new.size, req.size_hint),
+        redacted and view not in _BYTE_VIEWS,
+        raw_bytes=redacted and (view in _BYTE_VIEWS or view == "media"),
     )
     diff_id = content_key(
         old,
@@ -935,6 +949,9 @@ def _texts(
                 redact_stream.redact_bytes_file(side.raw, masked, req.redactor, deadline=deadline)
             except redact_stream.RedactionTimeout as exc:
                 raise DiffRefusal("timeout") from exc
+            for window, _block in _raw_windows(masked, deadline):
+                if _utf8_left_after_byte_pass(window, req.redactor):
+                    raise DiffRefusal("unsupported", "wide_credential_detected")
             side = dataclasses.replace(side, raw=masked, size=masked.stat().st_size)
             redacted = True
         if req.redactor is not None and _escapes_text(kind, view) and side.raw is not None:
