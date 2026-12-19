@@ -304,6 +304,12 @@ def _write_workspace(
     # landing between the read and the atomic write is silently reverted by this
     # import's whole-document publish.
     outcome: _WriteOutcome | None = None
+    overlay_workspaces = _overlay_document(data_home).get("workspaces")
+    if not isinstance(overlay_workspaces, dict):
+        # shortcut: an overlay "workspaces" that is not an object replaces the whole
+        # section on load, which no strategy here can resolve; read as no overlay
+        # entries until the results screen has an outcome for it.
+        overlay_workspaces = {}
 
     def _mutate(data: dict) -> dict | None:
         nonlocal outcome
@@ -316,7 +322,9 @@ def _write_workspace(
             return None
 
         canonical = str(workspace)
-        for existing in workspaces.values():
+        # The overlay's entries load too (and win a shared name), so a folder it
+        # already registers is there, and a name it holds is taken.
+        for existing in (*workspaces.values(), *overlay_workspaces.values()):
             if isinstance(existing, dict):
                 existing_dir = existing.get("dir")
             elif isinstance(existing, str):
@@ -334,7 +342,7 @@ def _write_workspace(
 
         base_name = _SAFE_NAME_RE.sub("-", workspace.name).strip("-._").lower()
         base_name = base_name[:64] or f"imported-{item.source_id}"
-        if base_name not in workspaces:
+        if base_name not in workspaces and base_name not in overlay_workspaces:
             workspaces[base_name] = {"dir": canonical}
             outcome = _WriteOutcome("imported")
             return data
@@ -349,7 +357,7 @@ def _write_workspace(
             f"{base_name}-{item.source_id}"[:64],
             f"{base_name[:55]}-{item.fingerprint[:8]}",
         ):
-            if candidate not in workspaces:
+            if candidate not in workspaces and candidate not in overlay_workspaces:
                 workspaces[candidate] = {"dir": canonical}
                 outcome = _WriteOutcome("imported", renamed_to=candidate)
                 return data
