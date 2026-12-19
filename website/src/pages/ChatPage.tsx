@@ -1324,6 +1324,8 @@ export default function ChatPage({ mode, embedded, embedMode, popout, noUrlSync 
             // would be rejected and blank that pane until reconnect.
             onFolderOpen={connected ? handleFolderOpen : undefined}
             onOpenCrewTab={handleOpenCrewTab}
+            // The single-chat surface's own opener and rule (transcriptRendering).
+            onOpenCapabilities={embedded || popout ? undefined : openMemberCapabilities}
             carryHostDraft={carryHostDraft}
             // The single-chat surface's own sign-in rule (transcriptRendering).
             noSignIn={embedded || popout}

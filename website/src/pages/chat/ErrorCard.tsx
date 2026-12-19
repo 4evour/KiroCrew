@@ -21,6 +21,7 @@ import { LimitContinueRow } from './LimitContinueRow'
 import { isStopEvent } from '../../lib/stopEvent'
 import { isSystemNoticeKind } from '../../lib/systemNotice'
 import type { ChatMessage } from '../../types'
+import type { OpenMateSessionsState } from '../../lib/crewMode'
 import { withOriginLink } from '../../components/withOriginLink'
 import { SessionTurnLimitButton } from '../../components/SessionTurnLimitMenu'
 import { AgentSpecChoiceCard, agentSpecAmbiguity } from './AgentSpecChoiceCard'
@@ -35,7 +36,7 @@ import { useRestartRefusal } from '../../hooks/useRestartRefusal'
 /** Where a capability refusal's fix lives: the member's Approvals section in
  *  the crewmate editor, or the editor itself (its Built from field picks the
  *  agent). */
-export type CapabilityFix = 'capabilities' | 'member'
+export type CapabilityFix = 'capabilities' | 'member' | 'profile'
 
 /** Session-start refusals the backend stamps (`meta.code`) from
  *  `agent_capabilities.prepare_member_capabilities`
@@ -58,6 +59,17 @@ const CAPABILITY_REFUSAL_FIX: Readonly<Record<CapabilityRefusalCode, CapabilityF
   foreign_private_copy: 'member',
   project_identity_changed: undefined,
   private_template_shadowed: undefined,
+}
+
+/** Where a capability fix opens `member`: the bot's Agent harness setting on
+ *  its Profile tab's Settings page (`profile`), else the member in the crewmate
+ *  editor, on its Approvals section for `capabilities`. */
+export function memberCapabilitiesLink(member: string, fix: CapabilityFix): { to: string; state?: OpenMateSessionsState } {
+  if (fix === 'profile') {
+    return { to: `/members?member=${encodeURIComponent(member)}`, state: { openMateSessions: true, tab: 'profile', setting: 'acp_backend' } }
+  }
+  const pane = fix === 'capabilities' ? '&pane=capabilities' : ''
+  return { to: `/capabilities?tab=crews&crew=${encodeURIComponent(member)}${pane}` }
 }
 
 export const capabilityRefusal = (m: Pick<ChatMessage, 'meta'>): { code: CapabilityRefusalCode; fix?: CapabilityFix } | undefined => {
@@ -429,6 +441,8 @@ export interface ErrorCardProps {
    * (embed, popout) and for a code whose fix is outside the dashboard.
    */
   onOpenCapabilities?: () => void
+  /** Opens the bot's settings, where its agent harness is picked, for a tool-limits refusal. */
+  onOpenToolLimits?: () => void
   /**
    * For a `private_template_shadowed` row: open the project agent file that
    * hides the member's own one, in the side panel. Omitted when no absolute
@@ -792,6 +806,7 @@ export const ErrorCard = memo(function ErrorCard(props: ErrorCardProps) {
     onOpenFile,
     onSwitchProject,
     onOpenProjectPicker,
+    onOpenToolLimits,
     onOpenTurnLimit,
     turnLimitSlot,
     onFreshSession,
@@ -1224,6 +1239,25 @@ export const ErrorCard = memo(function ErrorCard(props: ErrorCardProps) {
               {i18nT('pages.chat.errorCard.default_model')}
             </button>
           )}
+        </div>
+      </div>
+    )
+  }
+  if (onOpenToolLimits) {
+    return (
+      <div
+        className="bg-danger-subtle ring-1 ring-inset forced-colors:border ring-danger/20 rounded-md self-center w-full max-w-full min-w-0 px-3 py-2 flex flex-col gap-2 animate-scale-in"
+        data-testid="error-card"
+        data-tool-limits="true"
+      >
+        <div className="text-danger text-[13px] leading-5 min-w-0" style={{ overflowWrap: 'anywhere' }}>
+          {withOriginLink(displayText)}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Btn primary type="button" onClick={onOpenToolLimits} className={ACTION_BTN} data-testid="error-card-open-bot">
+            <Settings size={12} className="lucide-inline shrink-0" aria-hidden="true" />
+            {i18nT('pages.chat.errorCard.open_crewmate', { name: String((meta as { member?: unknown } | undefined)?.member ?? '') })}
+          </Btn>
         </div>
       </div>
     )

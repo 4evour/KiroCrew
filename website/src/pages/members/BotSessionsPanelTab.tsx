@@ -17,6 +17,7 @@ import { useTranslation } from 'react-i18next'
 import { useQueryClient } from '@tanstack/react-query'
 import { CheckCircle, ChevronDown, ChevronLeft, ExternalLink } from 'lucide-react'
 import ChatPane from '../../components/ChatPane'
+import type { CapabilityFix } from '../chat/ErrorCard'
 import ErrorNotice from '../../components/ErrorNotice'
 import StatusNotice from '../../components/StatusNotice'
 import { isTerminalApprovalRefusal } from '../../api/apiError'
@@ -65,14 +66,16 @@ export interface BotSessionsPanelTabProps {
   /** A row whose session is browsing now offers Live, which opens that live
    *  view big in the panel's Preview tab. */
   onWatchBrowser?: (key: string) => void
+  /** An error card's fix that opens a bot's settings (`ChatPaneProps.onOpenCapabilities`). */
+  onOpenCapabilities?: (member: string, fix: CapabilityFix) => void
 }
 
-export default function BotSessionsPanelTab({ root, mateName, liveSlots, slotsLoaded, openKey, onOpenKey, onOpenInChat, onPaneFocusChange, panelHidden = false, header, onWatchBrowser }: BotSessionsPanelTabProps) {
+export default function BotSessionsPanelTab({ root, mateName, liveSlots, slotsLoaded, openKey, onOpenKey, onOpenInChat, onPaneFocusChange, panelHidden = false, header, onWatchBrowser, onOpenCapabilities }: BotSessionsPanelTabProps) {
   const { t } = useTranslation()
   if (openKey) {
     return (
       <BotSessionView key={openKey} root={root} mateName={mateName} sessionKey={openKey} liveSlots={liveSlots} slotsLoaded={slotsLoaded}
-        onBack={() => onOpenKey(null)} onReopened={onOpenKey} onOpenInChat={onOpenInChat} onPaneFocusChange={onPaneFocusChange} panelHidden={panelHidden} />
+        onBack={() => onOpenKey(null)} onReopened={onOpenKey} onOpenInChat={onOpenInChat} onPaneFocusChange={onPaneFocusChange} panelHidden={panelHidden} onOpenCapabilities={onOpenCapabilities} />
     )
   }
   return (
@@ -85,7 +88,7 @@ export default function BotSessionsPanelTab({ root, mateName, liveSlots, slotsLo
   )
 }
 
-function BotSessionView({ root, mateName, sessionKey, liveSlots, slotsLoaded, onBack, onReopened, onOpenInChat, onPaneFocusChange, panelHidden }: {
+function BotSessionView({ root, mateName, sessionKey, liveSlots, slotsLoaded, onBack, onReopened, onOpenInChat, onPaneFocusChange, panelHidden, onOpenCapabilities }: {
   root: string
   mateName: string
   sessionKey: string
@@ -96,6 +99,7 @@ function BotSessionView({ root, mateName, sessionKey, liveSlots, slotsLoaded, on
   onOpenInChat: (key: string) => void
   onPaneFocusChange?: (focused: boolean) => void
   panelHidden: boolean
+  onOpenCapabilities?: (member: string, fix: CapabilityFix) => void
 }) {
   const { t } = useTranslation()
   const dispatch = useAppDispatch()
@@ -219,6 +223,7 @@ function BotSessionView({ root, mateName, sessionKey, liveSlots, slotsLoaded, on
       <RunInTerminalScope.Provider value={terminalScope}>
         <ChatPane slotKey={sessionKey} frameless focused={claimsKeys || undefined} pushToTalk={claimsKeys}
           historyKnown={slot.messages > 0}
+          onOpenCapabilities={onOpenCapabilities}
           onFocus={() => setPaneFocused(true)} />
       </RunInTerminalScope.Provider>
     )
