@@ -9,17 +9,18 @@
  * thread on the left stays where it is. Back or Escape returns to the list.
  *
  * Which session is open is the host's state (`openKey`), kept per Bot, so it
- * survives a switch to the Dashboard tab and back, and the Profile card can open
- * a session here. The Dashboard tab never learns about it.
+ * survives a switch to the Dashboard tab and back, and the Profile card or a
+ * session link (`?session=`) can open a session here. The Dashboard tab never
+ * learns about it.
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { CheckCircle, ChevronDown, ChevronLeft, ExternalLink } from 'lucide-react'
 import ChatPane from '../../components/ChatPane'
 import ErrorNotice from '../../components/ErrorNotice'
 import StatusNotice from '../../components/StatusNotice'
-import { isTerminalApprovalRefusal } from '../../api/apiError'
+import { apiErrorCode, isTerminalApprovalRefusal } from '../../api/apiError'
 import { RunInTerminalScope } from '../../components/runInTerminalScope'
 import { useSlotRunsHere } from '../../components/sessionEnvironmentHooks'
 import { useRunInTerminalBridge, useRunInTerminalRefs } from '../../hooks/useRunInTerminalBridge'
@@ -39,7 +40,7 @@ import { ApprovalInputText } from '../../components/ApprovalInputText'
 import { COMMAND_WRAP, CuedScrollBox } from '../../components/chat-input/CuedScrollBox'
 import { SoftConfirmWarning } from '../../components/chat-input/SoftConfirmCard'
 import { Btn } from '../../components/ui'
-import MateSessionsList, { MateSessionRecap, useMateSessionWorkers } from './MateSessionsList'
+import MateSessionsList, { MATE_SESSIONS_POLL_MS, MateSessionRecap, mateRecapQueryKey, recapGone, useMateSessionWorkers } from './MateSessionsList'
 import { useSlotActivity } from './useSlotActivity'
 
 export interface BotSessionsPanelTabProps {
@@ -65,22 +66,60 @@ export interface BotSessionsPanelTabProps {
   /** A row whose session is browsing now offers Live, which opens that live
    *  view big in the panel's Preview tab. */
   onWatchBrowser?: (key: string) => void
+  /** The session a link names (`?session=`): opened once the server says it is
+   *  one of this Bot's sessions; the list says so when the server says it is not. */
+  linkKey?: string | null
+  /** The link is done with: answered, or a session the person opened came first. */
+  onLinkSettled?: () => void
 }
 
-export default function BotSessionsPanelTab({ root, mateName, liveSlots, slotsLoaded, openKey, onOpenKey, onOpenInChat, onPaneFocusChange, panelHidden = false, header, onWatchBrowser }: BotSessionsPanelTabProps) {
+export default function BotSessionsPanelTab({ root, mateName, liveSlots, slotsLoaded, openKey, onOpenKey, onOpenInChat, onPaneFocusChange, panelHidden = false, header, onWatchBrowser, linkKey = null, onLinkSettled }: BotSessionsPanelTabProps) {
   const { t } = useTranslation()
+  // Read only while a link waits; the list and the open session share this answer.
+  const { listed, workers } = useMateSessionWorkers(linkKey ? root : '', liveSlots)
+  const listedLink = !!linkKey && workers.some(w => w.key === linkKey)
+  // A key the list does not name is asked of its own recap route: the list leaves
+  // out closed sessions past its page and its read can fail, while the recap
+  // answers for the Bot's whole tree. Asked once a read in flight has answered,
+  // since it may name a session closed since the cached one.
+  const recap = useQuery({
+    queryKey: mateRecapQueryKey(root, linkKey || ''),
+    queryFn: () => api.crewWorkerRecap(root, linkKey || ''),
+    enabled: !!linkKey && !listedLink && slotsLoaded && !listed.isPending && !listed.isFetching,
+    refetchInterval: q => (recapGone(q.state.error) ? false : MATE_SESSIONS_POLL_MS),
+  })
+  const linked = listedLink || (!!linkKey && !!recap.data)
+  // Only the server's own answer says the key is not this Bot's; any other
+  // failure keeps the link waiting, with the list on screen.
+  const notTheBots = !linked && !!linkKey && apiErrorCode(recap.error) === 'not_a_worker'
+  const [linkMissed, setLinkMissed] = useState(false)
+  useEffect(() => {
+    if (!linkKey) return
+    // A session the person opened while the link waited stands.
+    if (openKey && openKey !== linkKey) { onLinkSettled?.(); return }
+    if (!linked && !notTheBots) return
+    if (linked) onOpenKey(linkKey)
+    setLinkMissed(notTheBots)
+    onLinkSettled?.()
+  }, [linkKey, openKey, linked, notTheBots, onOpenKey, onLinkSettled])
+  // The notice answers the link only until a session opens.
+  useEffect(() => { if (openKey) setLinkMissed(false) }, [openKey])
   if (openKey) {
     return (
       <BotSessionView key={openKey} root={root} mateName={mateName} sessionKey={openKey} liveSlots={liveSlots} slotsLoaded={slotsLoaded}
         onBack={() => onOpenKey(null)} onReopened={onOpenKey} onOpenInChat={onOpenInChat} onPaneFocusChange={onPaneFocusChange} panelHidden={panelHidden} />
     )
   }
+  const missed = linkMissed
+    ? <StatusNotice testId="bot-sessions-link-missed" message={t('pages.membersPage.sessions_panel_link_missed', { name: mateName })} onDismiss={() => setLinkMissed(false)} />
+    : null
   return (
     <div className="h-full min-h-0 overflow-y-auto p-3" data-testid="bot-sessions-panel">
       <MateSessionsList root={root} mateName={mateName} liveSlots={liveSlots} slotsLoaded={slotsLoaded}
         onOpen={w => onOpenKey(w.key)} header={header}
         onWatch={onWatchBrowser ? w => onWatchBrowser(w.key) : undefined}
-        empty={<p className="m-0 text-[13px] text-muted" data-testid="bot-sessions-panel-empty">{t('pages.membersPage.sessions_panel_empty')}</p>} />
+        notice={missed}
+        empty={<>{missed}<p className="m-0 text-[13px] text-muted" data-testid="bot-sessions-panel-empty">{t('pages.membersPage.sessions_panel_empty')}</p></>} />
     </div>
   )
 }

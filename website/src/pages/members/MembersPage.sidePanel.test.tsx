@@ -14,6 +14,7 @@ import { memberProjectionStore } from '../../state/memberProjectionStore'
 import { sseConnected, sseSlots } from '../../store/dashboardSlice'
 import { readPaneDraft } from '../../utils/chatPaneDrafts'
 import { api } from '../../api/client'
+import { ApiError } from '../../api/apiError'
 import { resetDashboardOnLoad } from './dashboardOnLoad'
 import { CREW_SESSIONS_TAB_ID } from './membersPageModel'
 import { ROSTER_KEEP_OPEN_KEY } from './rosterKeepOpen'
@@ -600,6 +601,37 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
     fireEvent.click(await within(card).findByText('Fix login bug'))
     expect(await screen.findByTestId('bot-session-title')).toHaveTextContent('Fix login bug')
     expect(screen.getByTestId(`side-panel-leading-tab-${CREW_SESSIONS_TAB_ID}`)).toHaveAttribute('aria-selected', 'true')
+  })
+
+  describe('a session link (`?session=`) opens that session in the Sessions tab', () => {
+    const SLOTS = [
+      { key: 'member-oncall', mode: 'member', running: false, messages: 0 },
+      { key: 'chat-w1', title: 'Fix login bug', mate_root: 'member-oncall', running: true, messages: 2 },
+      { key: 'chat-other', title: 'Someone else', running: false, messages: 1 },
+    ]
+
+    it("opens the Bot's session the link names in a closed panel, then drops the request from the URL", async () => {
+      localStorage.setItem(PANEL_OPEN_KEY, '0')
+      const { store } = await renderPage([row({ bound: true, slot_key: 'member-oncall' })], 'kirocrew', { route: '/members?member=oncall&session=chat-w1' })
+      act(() => { store.dispatch(sseSlots(SLOTS as never)) })
+      expect(await screen.findByTestId('bot-session-title', undefined, PANE_READY)).toHaveTextContent('Fix login bug')
+      expect(screen.getByTestId(`side-panel-leading-tab-${CREW_SESSIONS_TAB_ID}`)).toHaveAttribute('aria-selected', 'true')
+      // Beside the Bot's thread pane, which stays put.
+      expect(screen.getAllByTestId('chat-pane-stub').map((p) => p.firstChild?.textContent)).toEqual(['member-oncall', 'chat-w1'])
+      await waitFor(() => expect(currentUrl()).toBe('/members?member=oncall'))
+    })
+
+    afterEach(() => { vi.mocked(api.crewWorkerRecap).mockReset() })
+    it("a key the server says is not one of the Bot's sessions leaves the tab on its list, with a notice", async () => {
+      vi.mocked(api.crewWorkerRecap).mockRejectedValue(new ApiError(404, 'not a worker', JSON.stringify({ error: 'not a worker', code: 'not_a_worker' })))
+      const { store } = await renderPage([row({ bound: true, slot_key: 'member-oncall' })], 'kirocrew', { route: '/members?member=oncall&session=chat-other' })
+      act(() => { store.dispatch(sseSlots(SLOTS as never)) })
+      expect(await screen.findByTestId('bot-sessions-link-missed', undefined, PANE_READY)).toHaveTextContent("The linked session is not one of oncall's sessions.")
+      expect(screen.getByTestId('bot-sessions-panel')).toHaveTextContent('Fix login bug')
+      expect(screen.queryByTestId('bot-session-view')).toBeNull()
+      expect(screen.getAllByTestId('chat-pane-stub').map((p) => p.firstChild?.textContent)).toEqual(['member-oncall'])
+      expect(api.crewWorkerRecap).toHaveBeenCalledWith('member-oncall', 'chat-other')
+    })
   })
 
   it('the Workspace tab heads its file browser "Workspace" too, not "Files" (issue #28031)', async () => {

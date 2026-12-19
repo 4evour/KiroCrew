@@ -34,6 +34,9 @@ vi.mock('../api/client', () => ({
     chatSlotEnvironment: vi.fn(() => Promise.resolve({ profile: null, profiles: [] })),
     // Nothing to connect to and no link: the header shows no channel chip.
     channelTargets: vi.fn(() => Promise.resolve([])),
+    // A session's recap, which a session link is checked against: unread unless
+    // a case answers it.
+    crewWorkerRecap: vi.fn(() => Promise.reject(new Error('no recap'))),
     memberThread: vi.fn(),
     // Mate's first greeting: the server decides, so the page only asks.
     memberGreet: vi.fn(() => Promise.resolve({ outcome: 'started' })),
