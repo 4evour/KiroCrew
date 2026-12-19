@@ -128,6 +128,15 @@ describe('MarkdownPanel diff engine', () => {
     expect(screen.queryByTestId('markdown-panel-partial-notice')).toBeNull()
   })
 
+  it('pages a pair the gateway decoded lossily, and opens it by itself', async () => {
+    // Two different Latin-1 bytes decode to one replacement character, so the
+    // pair's patch is empty although git saw a change.
+    vi.mocked(api.fileDiff).mockResolvedValue({ diff: '', original: 'caf\ufffd\n', status: 'modified', lossy: true })
+    render(<Panel filePath="/repo/latin.txt" content={'caf\ufffd\n'} diffMode={false} />)
+    expect(await screen.findByTestId('paged-diff', {}, CHAIN)).toHaveAttribute('data-path', '/repo/latin.txt')
+    expect(screen.queryByTestId('pierre-diff')).toBeNull()
+  })
+
   it('gives a byte-backed file a diff through the paged view', async () => {
     render(<Panel filePath="/repo/logo.png" content="" />)
     expect(await screen.findByTestId('paged-diff', {}, CHAIN)).toHaveAttribute('data-path', '/repo/logo.png')
