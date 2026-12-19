@@ -14,6 +14,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection
 
 if TYPE_CHECKING:
+    import time
+
     from kiro_crew.slack.gateway import (
         L4_GATEWAYD,
         LADDER,
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
         logger,
         maintenance_executor,
         pin_gateway_part,
+        platform_compat,
         resolve_prefetch,
         rewrite_agents,
         rewrite_kwargs,
@@ -984,8 +987,21 @@ async def _stop_mcp_broker(self: GatewayOrchestrator) -> None:
             await stop_active_service()
         except Exception:
             logger.exception("mcp-gateway: resource subscription holders did not stop cleanly")
+    from kiro_crew.mcp_gateway import backend_record
     from kiro_crew.mcp_gateway.live_manager import set_live_manager
 
+    # The backends each spawned daemon's record lists, for the line that says how
+    # its stop ended. Read while the handles still hold the managers, so a stop
+    # cancelled here leaves them for the next stop to shut down.
+    recorded: dict[GatewayManager, int] = {}
+    for mgr in (self._mcp_gateway_pending, self._mcp_gateway_manager):
+        daemon = getattr(mgr, "_process", None)
+        if mgr is None or daemon is None or daemon.returncode is not None:
+            continue
+        record = backend_record.record_path(mgr.socket_path)
+        with contextlib.suppress(OSError, ValueError):
+            raw = await asyncio.to_thread(record.read_text, encoding="utf-8")
+            recorded[mgr] = len(backend_record.parse(raw))
     managers = (self._mcp_gateway_pending, self._mcp_gateway_manager)
     self._mcp_gateway_pending = None
     self._mcp_gateway_manager = None
@@ -993,8 +1009,28 @@ async def _stop_mcp_broker(self: GatewayOrchestrator) -> None:
     for mgr in managers:
         if mgr is None:
             continue
+        # Read before shutdown() clears it: the daemon this manager spawned (an
+        # adopted one has none).
+        daemon = getattr(mgr, "_process", None)
+        if daemon is not None and daemon.returncode is not None:
+            daemon = None
+        started = time.monotonic()
         try:
             await mgr.shutdown()
+            if daemon is not None:
+                code = daemon.returncode
+                ended = {
+                    0: "drained",
+                    -platform_compat.SIGKILL: "SIGKILLed",
+                    None: "has no exit status yet",
+                }
+                logger.info(
+                    "mcp-gateway: broker pid=%s %s in %.1fs; %d backends on record at the stop",
+                    daemon.pid,
+                    ended.get(code, f"exited with code {code}"),
+                    time.monotonic() - started,
+                    recorded.get(mgr, 0),
+                )
         except Exception:
             logger.exception("mcp-gateway: broker shutdown failed")
 
