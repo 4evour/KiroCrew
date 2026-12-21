@@ -90,6 +90,7 @@ from kiro_crew.config.sections import (  # noqa: F401
     PREFERRED_LANGUAGES,
     link_pattern_url_ok,
 )
+from kiro_crew.config.sections_dashboard import dashboard_replacing_non_object  # noqa: F401
 from kiro_crew.constants import WINDOWS_DEVICE_STEMS  # noqa: F401
 from kiro_crew.dashboard import git_repo_touches as _git_repo_touches  # noqa: F401
 from kiro_crew.dashboard import part_stream, upload_destination  # noqa: F401
@@ -150,6 +151,7 @@ from kiro_crew.dashboard.file_api.desktop import (  # noqa: F401
     api_upload,
 )
 from kiro_crew.dashboard.file_api.editor import (  # noqa: F401
+    _decoded,
     _read_safe_end,
     _resolve_diff_path,
     _too_large,
@@ -421,6 +423,7 @@ from kiro_crew.hooks import (  # noqa: F401
     safe_read_file_bytes,
     safe_read_prefix,
     unc_probe_allowed,
+    unc_root_refused,
 )
 from kiro_crew.image_refs import PATH_MARKS  # noqa: F401 - owner: uploads
 from kiro_crew.memory_stores import MEMORY_DB_FILE  # noqa: F401 - owner: pinned_io
@@ -1440,6 +1443,11 @@ _PROJECT_TREE_SKIP_DIRS = frozenset(
 # The dot-named tool folders of the tree's set, also hidden by the Open/Browse
 # picker and the file browser.
 _HIDDEN_TOOL_DIRS = frozenset(d for d in _PROJECT_TREE_SKIP_DIRS if d.startswith("."))
+
+
+#: The internal mark of an ``api_file_diff`` worker result whose HEAD body is not
+#: UTF-8, popped before the answer is sent.
+_LOSSY = "_lossy"
 
 
 # Every function the owners define runs on this module's globals, so a patch of

@@ -898,7 +898,7 @@ exception: a nested start that shares its parent's runtime is checked with its
 own price at 0 (*Memory waits* below), so it can take the host to
 the floor less its shared price (the floor gives way by one shared start, not
 by a fan-out). The floor is not
-above `resource_critical_gb` (both 2.0 at defaults, and posture counts equal as
+above the critical line (the floor is 2.0 and the line at least 2.0 at defaults, and posture counts equal as
 critical), so a host admission has filled to the floor reads `critical`: cron
 defers its firings and the adaptive controller cuts and pauses the MCP spawn
 gate (never the subagent cap, [adaptive-concurrency.md](adaptive-concurrency.md))
@@ -2382,7 +2382,9 @@ a backend named when the chat was created (its pick, `members.session_backend_pi
 is not one. A start that loses a guard on a backend configuration gives (what it gives
 the origin chat, with a workflow step's key resolved to its run's origin, and
 `subagent_start_backend` with no backend named) starts with no prompt; the first time for an (agent, backend, lost guards) set one line says so: a
-notice row in the origin chat when it has a tab, else the run's `guard_note`, which
+notice row in the origin chat when an open tab shows it (`_displaying_slot`, so a Task
+Runner result chat and a workflow result tab are found too), else the run's
+`guard_note`, which
 its completion event, fallback notification, `spawn_status`, `spawn_list`, blocking
 `spawn_sub_agents` records, and CLI `spawn list` and `spawn run` (stderr) carry.
 That line and the prompt's sentence below
@@ -3968,8 +3970,10 @@ A guard-ratchet in `test/test_spawn_silent_flag.py` fails any new
 `dashboard_state.notify` site in the injection routes that does not decide
 `info.silent`.
 
-The parent's tab is looked up first (`_parent_tab`); a tab restored as a
-sidebar row loads its window off the loop before the completion lands. When
+The parent's tab is looked up first (`_parent_tab`, by the parent key the open slot
+shows through `_slot_for_parent`, so a Task Runner result chat and a workflow
+result tab are found by their published name, not the key folded); a tab restored
+as a sidebar row loads its window off the loop before the completion lands. When
 that lookup or load raises (an unreadable stored window), `_subagent_done`
 logs it and treats the tab as closed: the completion takes the parent's own
 route now, as a parked completion does, instead of escaping before any route
@@ -3979,7 +3983,11 @@ The failure card (`_subagent_event` on `subagent_injection_failed`) and the
 orphan notice (`_orphan_notify`) load a restored tab the same way and treat an
 unreadable window as no tab too. The failure card then goes out as its
 `subagent_injection_failed` frame only, and `_orphan_notify` returns `False`,
-so the manager sends the notice to the owner instead.
+so the manager sends the notice to the owner instead. The failure card's tab and
+`_orphan_notify` resolve the open tab showing the parent (`_displaying_slot`,
+else the published tab name and the fold), so a Task Runner result chat and a
+workflow result tab are found; `notify_injection_failed` names the tab through
+the published tab name first for the same reason.
 
 ### Two-Level Timeout
 
@@ -4000,7 +4008,7 @@ On timeout (inner or outer):
 
 **Person-only directives are refused out loud.** A completion's turn is not a person's, and no session applier reads its stream, so `_inject_with_retry` streams with `person_only_directive_refuser` (`dashboard/session_directive_apply.py`, the observer the cron turn and workflow steps use) on the parent's key: each completed `set_project`, `reset_conversation`, `chat_tag` or `suggest_followup` call is refused with `refuse_user_origin_directive` (its wording, and a SEL `denied` row), and the refusals of every attempt lead the reply the channel or cron route delivers. Nothing is applied. The reply itself loses each line that only quotes a directive marker (`session_directive.strip_quoted_markers`), which the model read in a tool result.
 
-**The report turn is gated with the parent's session key.** Every attempt hands `stream_and_collect` the parent's session key, so the tool gate judges each call by the profile bound to the parent's surface (and the held limits of the Bot the parent session runs as), the identity the spawn gate gives that turn's spawns. A child that registers while a cron turn streams on its parent key records the agent that turn is judged as (`parent_agent`, from `cron_turn_agents`); its report turn hands the gate that name and notes it for its own spawns, so a `task` profile bound to it judges the turn in place of the surface profile, as on the cron turn. A child that waits in the queue until that turn has ended records the note held on the key when it is registered at its drain, usually none; a child that registers with no noted turn records none. A wave's flush-only record names the agent a held member of its wave recorded, so the turn that hands back those held reports is judged as theirs would be. With no profile bound there, the call is approved as before. It is marked unattended only under `hooks.fail_closed_unattended` ([governance.md](governance.md)).
+**The report turn is gated with the parent's session key.** Every attempt hands `stream_and_collect` the parent's session key, so the tool gate judges each call by the profile bound to the parent's surface (and the held limits of the Bot the parent session runs as), the identity the spawn gate gives that turn's spawns. A child that registers while a cron turn streams on its parent key records the agent that turn is judged as (`parent_agent`, from `cron_turn_agents`); its report turn hands the gate that name and notes it for its own spawns, so a `task` profile bound to it judges the turn in place of the surface profile, as on the cron turn. A child that waits in the queue until that turn has ended records the note held on the key when it is registered at its drain, usually none; a child that registers with no noted turn records none. A wave's flush-only record names the agent a held member of its wave recorded, so the turn that hands back those held reports is judged as theirs would be. A cron parent whose job shows in chat gets its report as a queued turn of the job's tab instead; the queued completion carries the recorded agent, and the turn drained from it notes it for that turn's spawns until a person's words reach the card or the turn ([governance.md](governance.md)). With no profile bound there, the call is approved as before. It is marked unattended only under `hooks.fail_closed_unattended` ([governance.md](governance.md)).
 
 **Reconnect recovery**: `subscribe_subagents` in `ws.py` restores both managed and native subagent cards. Managed subagents are authoritative in `SubagentManager` while the gateway that ran them is alive: running records replay as `subagent_snapshot`, and recently completed records replay as `subagent_done`, including terminal `elapsed` and cumulative `credits`. Managed results remain disk-backed and are not copied into inline Redux card payloads. The `agent` on those frames, on the live `subagent_done`, and in the crew log's `subagent/spawned` entry a restarted gateway folds the panel from (`admission/gate_reporting.py`) is `SubagentInfo.run_agent`: the spawn's own `agent`, else the execution record's `template_id`, the same name the `subagent_spawn` frame and the run's `state.json` carry, so a `crew=` or inherited spawn keeps its agent chip instead of the client's `kirocrew` default.
 
@@ -5321,7 +5329,9 @@ when the parent's own call already returned every member it carries:
   takes the flagged ids only at the landed release of the turn that received
   them, where they go on `_subagents_inline_collected`, the synthesis turn's
   bookkeeping, and a completion of theirs already queued there is settled
-  (`_settle_collected_on_slot`).
+  (`_settle_collected_on_slot`). The tab showing the parent is resolved by
+  `_displaying_slot`, so a Task Runner result chat and a workflow result tab are
+  settled there too.
 - **A mark is pending until its turn releases, for every parent.** `written`
   means the reply's bytes reached kiro-cli's pipe, not that the parent's model
   finished with them: a cron deadline, a stop, a reap or a failure can still
@@ -5554,9 +5564,12 @@ Blocking wait semantics:
 - Returns a newline-separated list of per-agent JSON results (`status`: `completed`; `stopped`, with a `note` in the completion event's words, for a run that was stopped: not a finished result, or a whole answer when the stop landed as it finished; or `error` for a run that finished badly), followed when they apply by the `still_running` envelope, the `queued` record of members not yet started, a `resume_pending` note, an `unknown_acceptance` record of the members whose `POST /api/spawn` failed in transport (`transport_error`: the gateway may have accepted them, so they are never listed as `spawn_errors`; with no confirmed member the call says `acceptance status is unknown`, as `spawn_run` does) and a `spawn_errors` record, all redacted for credentials, inside URLs too. A failed child's result entry
 carries its retained transcript in a `text` field, summarized past
 `COMPLETION_KEEP_DEFAULT_CHARS` to the same disk-path pointer a completed child's
-result uses.
+result uses. When the reply would pass `MAX_RESPONSE_LEN`, the cut falls in the
+member results (`…[response truncated]`) and the closing records follow it whole
+(`_SubAgentsStep._fit_reply`), within the same cap: a member past the cut is not marked
+collected, and the records reach the caller nowhere else.
 - **The result is held until the parent holds its slot again.** A `subagent:<id>` parent yielded its lane slot for this wait (W3); once every child is settled the tool long-polls `GET /api/spawn/{parent}/resume?wait_secs=8` (`_ResumeHold.probe`, one probe per deferred step) until `granted` — each request is held server-side on the grant event, so there is no grant interval — bounded by the same `max_wait` deadline. `known=False` (finished run, other incarnation, legacy gateway error payload) and a chat-turn parent release the hold at once. If the deadline passes while the slot is still ungranted, the children's results are still returned, followed by `{"status": "resume_pending", "parent": id, "note": ...}`.
-- **The wait expiring is a fact about the call, not about the children.** When the wait ends with sub-agents unsettled (`max_wait` passed, or a member's last read failed and it is `unread`), the result ends with ONE envelope `{"status": "still_running", "task_ids": [...], "states": {id: "running" | "waiting_permission" | "waiting_to_resume" | "unread"}, "waited_secs": N, "query": "spawn_status/spawn_list", "note": ...}`, where `waited_secs` is how long this call waited, at most `max_wait`. Members accepted but not started are not in it: they are reported in the separate `{"status": "queued", "agents": {id: reason}}` record described above. Those children are NOT cancelled, NOT marked failed or timed out, NOT marked collected (so their completion events still inject), and keep their own execution budget (`subagent_timeout_secs`); the tool's own SEL outcome is `partial` with a `still_running` count (the audited wrapper writes its generic `completed` row for the invocation as well), while the reply reports which children remain unfinished. Settled siblings' results are still returned inline in the same reply.
+- **The wait expiring is a fact about the call, not about the children.** When the wait ends with sub-agents unsettled (`max_wait` passed, or a member's last read failed and it is `unread`), the result ends with ONE envelope `{"status": "still_running", "task_ids": [...], "states": {id: "running" | "waiting_permission" | "waiting_to_resume" | "unread"}, "waited_secs": N, "query": "spawn_status/spawn_list", "note": ...}`, where `waited_secs` is how long this call waited, at most `max_wait`. Members accepted but not started are not in it: they are reported in the separate `{"status": "queued", "agents": {id: reason}}` record described above. Those children are NOT cancelled, NOT marked failed or timed out, NOT marked collected (so their completion events still inject), and keep their own execution budget (`subagent_timeout_secs`); the tool's own SEL outcome is `partial` with a `still_running` count (the audited wrapper writes its generic `completed` row for the invocation as well), while the reply reports which children remain unfinished. Settled siblings' results are still returned inline in the same reply. A `subagent:` parent gets no completion event (its children's completions ring the bell only), so for it the `still_running` and `queued` notes and the abandon reply say instead that those messages will not reach it and to read a listed run with `spawn_status`; a reply cut for it ends with a `{"status": "past_the_cut", "task_ids": [...]}` record naming the members whose results did not fit, which are not marked collected.
 
 Difference from `spawn_run`: `spawn_run` returns immediately and delivers
 results later via completion-event injection; `spawn_sub_agents` blocks and
@@ -6505,7 +6518,7 @@ Decision + lifecycle:
   `acp.kas_subagent_sharing.runtime_hosts_subagents` of the parent's own
   process: its handshake advertised `sessionCapabilities.close`
   (`AcpRuntime.can_release`), the engine recorded at its spawn
-  (`bundle_engine_version` or `relay_engine_version`) is at or above
+  (`bundle_engine_version`) is at or above
   `KAS_CHAT_SHARING_MIN_ENGINE`, it was not spawned in KAS machine mode nor under
   a looser `agent.sandbox` tier than a fresh start gets (`sandbox_tier_tightened`), and the
   parent's provider holds no chat-sharing lease on it. Each term reads fields

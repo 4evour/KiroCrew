@@ -16,6 +16,7 @@ import stat as stat_module  # noqa: F401
 import time
 import uuid
 import weakref
+from contextlib import ExitStack
 from pathlib import Path
 from typing import (  # noqa: F401
     Any,
@@ -70,7 +71,6 @@ from kiro_crew.acp.types import (
     STOP_REASON_CANCELLED,
     STOP_REASON_COMPACTION_FAILED,
     STOP_REASON_END_TURN,
-    STOP_REASON_MAX_TOKENS,
     STOP_REASON_MAX_TURN_REQUESTS,
     STOP_REASON_REFUSAL,
     STOP_REASON_STALE_RECOVER,
@@ -122,6 +122,7 @@ from kiro_crew.context import (
     prefetch_session_memory,
 )
 from kiro_crew.crew_log import emit as crew_log_emit
+from kiro_crew.cron_turn_agents import report_turn_note
 from kiro_crew.dashboard import chat_turn as _chat_turn
 from kiro_crew.dashboard import deferred_steer as _deferred_steer
 from kiro_crew.dashboard import full_chat_waits  # noqa: F401 -- read by elicitation_prompt
@@ -168,6 +169,9 @@ from kiro_crew.dashboard.chat_turn.app_agent_binding import (
     _on_app_agent_not_loaded,
     _recover_app_agent_binding,
 )
+from kiro_crew.dashboard.chat_turn.background_compaction import (  # noqa: F401
+    _bg_compact_launch_hold,
+)
 from kiro_crew.dashboard.chat_turn.crew_log_attribution import (
     PENDING_CHANNEL_ATTR,
     _crew_log_class,
@@ -175,12 +179,7 @@ from kiro_crew.dashboard.chat_turn.crew_log_attribution import (
     _slot_predecessor_store,
     _turn_close_crew_log,
 )
-from kiro_crew.dashboard.chat_turn.decisions_hooks import (
-    _JEV_ROUTE_AUTO_MODELS,
-    _cancel_tool_risk_badges,
-    _note_tool_risk_terminal,
-    _settle_tool_risk_badges,
-)
+from kiro_crew.dashboard.chat_turn.decisions_hooks import _JEV_ROUTE_AUTO_MODELS
 from kiro_crew.dashboard.chat_turn.deny_chokepoints import (  # noqa: F401
     _redact_display_text,
     _steer_policy_notice,
@@ -264,7 +263,10 @@ from kiro_crew.dashboard.chat_turn.queue_drain import (  # noqa: F401
     idle_slot_admits_drain,
     read_tab_notices,
     settle_drained_subagent_notices,
+    stamp_reported_agent,
     subagents_hold_user_messages,
+    turn_report_note,
+    turn_reported_agent,
 )
 from kiro_crew.dashboard.chat_turn.queue_hold import turn_end_starts  # noqa: F401
 from kiro_crew.dashboard.chat_turn.recipient import (  # noqa: F401
@@ -1132,6 +1134,9 @@ async def _run_chat(
     # or channel gets only the final reply -- no "Thinking…" placeholder, no task
     # stream, and no outcome line for a quiet end.
     _mirror_reply_only: bool = False,
+    # One of a Bot's own check-ins (``goal_reminder.fire``): sets the turn's
+    # ``slot._turn_goal_checkin``.
+    _goal_checkin: bool = False,
     # The Slack message this turn answers, routed from its linked thread
     # (``route_linked_thread``): the thread's session key, the sender, and whether
     # it was a voice memo. The mirror speaks the answer there as an unlinked
@@ -1205,6 +1210,7 @@ async def _run_chat(
         _card_origin=_card_origin or _app_wrote,
         _prompt_on_channel=_prompt_on_channel,
         _mirror_reply_only=_mirror_reply_only,
+        _goal_checkin=_goal_checkin,
         _slack_voice=_slack_voice,
         _turn_actor=_turn_actor or ("app" if _app_wrote and not _directive_self_wake else ""),
         _sound_automation=_sound_automation,
@@ -1218,9 +1224,6 @@ async def _run_chat(
         _router_marker=_router_marker,
         _message_is_typed=_message_is_typed and not _app_wrote,
     )
-    # A queued tool-risk call asks only while no Stop has reached the turn, by the
-    # runner's own reading of one (``_stop_pressed``), checked when its turn to ask comes.
-    turn._tool_risk_stopped = _stop_pressed
     # Bench timing (KIROCREW_TURN_TIMING): top-level user prompts only, the
     # same population as the TTFT histogram.
     _timed = _prompt_depth == 0 and not _synthetic_payload and not _agent_started
@@ -1291,6 +1294,8 @@ async def _run_chat(
     # turn's task and context) hides the open record from every gate and phase
     # it reaches, and gives it back on the way out.
     _timing_hidden = None if _recorded else turn_timing.suspend()
+    # Held from the stream's start to this turn's end: see the hold below.
+    _turn_notes = ExitStack()
     try:
         if _recorded:
             turn_timing.mark("admit_start")
@@ -1340,6 +1345,11 @@ async def _run_chat(
         # The gateway-wide heartbeat ticks while any turn holds it; released first
         # in ``finally`` below.
         state.hold_turn_heartbeat(turn, slot.key)
+        # A sub-agent's report into a cron job's tab, or a verbatim retry of it, is
+        # judged as the agent the run recorded, as on the cron route
+        # (``cron_turn_agents``): its spawns read that note until other words reach
+        # the turn. Any other turn notes none.
+        _turn_notes.enter_context(turn_report_note(turn))
         # This turn's stream alone draws what Claude Code's background work made; the
         # release takes the mark back.
         _expect_background_draw(client)
@@ -1571,19 +1581,6 @@ async def _run_chat(
                 # cut, so it runs after the call's audit and hooks above.
                 await _render_subagent_app(turn, event)
             elif event.kind == EVENT_COMPLETE:
-                # Before any await: an aborted turn asks no queued call more.
-                _note_tool_risk_terminal(
-                    turn,
-                    model_end=event.stop_reason
-                    in (
-                        "",
-                        STOP_REASON_END_TURN,
-                        STOP_REASON_MAX_TOKENS,
-                        STOP_REASON_MAX_TURN_REQUESTS,
-                    )
-                    and not getattr(event, "tool_interrupted", False)
-                    and not getattr(event, "synthetic_completion", False),
-                )
                 await _settle_echo_hold(turn)
                 _flow = await _on_complete(turn, event)
                 if _flow is _Flow.BREAK:
@@ -1591,8 +1588,6 @@ async def _run_chat(
 
         # A stream that ended with no terminal event still ends the segment.
         await _settle_echo_hold(turn)
-        # The saved turn carries its calls' badges; a stopped turn asks nothing more.
-        await _settle_tool_risk_badges(turn)
         # Before every arm that reads ``_refusal_reasons``.
         _fold_host_refusals(turn)
         _flow = await _turn_stop_recovery(turn)
@@ -1612,19 +1607,14 @@ async def _run_chat(
         await _turn_stop_hook(turn)
         await _turn_release_held_markers(turn)
     except asyncio.CancelledError:
-        _cancel_tool_risk_badges(turn)  # before recovery can suspend; never awaits
         await _on_cancelled(turn)
     except AcpAuthRequired as exc:
-        _cancel_tool_risk_badges(turn)  # before recovery can suspend; never awaits
         await _on_auth_required(turn, exc)
     except AcpProcessDied as exc:
-        _cancel_tool_risk_badges(turn)  # before recovery can suspend; never awaits
         await _on_process_died(turn, exc)
     except PromptBusyExhaustedError:
-        _cancel_tool_risk_badges(turn)  # before recovery can suspend; never awaits
         await _on_prompt_busy(turn)
     except AcpError as exc:
-        _cancel_tool_risk_badges(turn)  # before recovery can suspend; never awaits
         # The exception CLASS is logged alongside the message because the
         # session-health scanner keys its prompt_stuck signal off this line, and
         # the message text is not a reliable carrier: _format_acp_error
@@ -1727,17 +1717,13 @@ async def _run_chat(
         else:
             await _on_acp_error_card(turn, exc)
     except AcpRequestTimeout as exc:
-        _cancel_tool_risk_badges(turn)  # before recovery can suspend; never awaits
         turn._msg = str(exc)
         await _on_request_timeout(turn, exc, agent_started=_agent_started)
     except _AppAgentNotLoaded as exc:
-        _cancel_tool_risk_badges(turn)  # before recovery can suspend; never awaits
         await _on_app_agent_not_loaded(turn, exc)
     except SessionClosingError:
-        _cancel_tool_risk_badges(turn)  # before recovery can suspend; never awaits
         await _on_session_closing(turn)
     except Exception as exc:
-        _cancel_tool_risk_badges(turn)  # before recovery can suspend; never awaits
         await _on_error(turn, exc)
     finally:
         running_bot_turns.end(turn)  # first, so nothing below can skip it; never raises
@@ -1747,7 +1733,7 @@ async def _run_chat(
         _disarm_first_event_notice(turn)
         trace_turns.release_turn_root(_trace_root)
         state.release_turn_heartbeat(turn)
-        _cancel_tool_risk_badges(turn)  # never raises, never awaits
+        _turn_notes.close()  # never raises
         if _recorded:
             # A turn with no visible output (error, stop, tool-only, cancel)
             # still reports where its time went; emit is once per record.
